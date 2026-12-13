@@ -1,4 +1,4 @@
-Keep a BB thread focused on reading, planning, asking, delegating, and reporting while child worker threads carry out each unit of work in your environment or isolated worktrees.
+Run long BB sessions where the main thread reads, plans, asks, delegates, and reviews while child worker threads carry out each unit of work in your checkout or isolated worktrees.
 
 Long-running threads often start out delegating and later drift into editing files, running commands, or patching worker output directly. In `guard` and `block` enforcement levels, a timeline watchdog inspects new work as the conversation continues so direct work is recorded, corrected, or stopped.
 
@@ -22,6 +22,6 @@ Recognised read-only shell commands are allowed by default unless disabled or ru
 
 The `bb orchestrator-mode` CLI provides `status`, `delegate`, `on`, `off`, `scope`, `violations`, `default`, `worker`, and `contract`, all supporting `--json`. Settings resolve per project over Global defaults under **Settings > Installed plugins > oh-my-bb**.
 
-**Conflict notice:** `oh-my-bb` keeps the `orchestrator_delegate` and `orchestrator_review` tool names and the `bb orchestrator-mode` CLI namespace for drop-in workflow compatibility. Do not enable `oh-my-bb` alongside `orchestrator-mode` at the same time.
+**Runtime conflict notice:** `oh-my-bb` keeps the `orchestrator_delegate` and `orchestrator_review` tool names and the `bb orchestrator-mode` CLI namespace for drop-in workflow compatibility. Across plugins, BB keeps the earlier plugin's tool registrations: if `orchestrator-mode` is enabled first, `oh-my-bb`'s duplicate tools are dropped and BB reports the reason in `oh-my-bb`'s plugin status detail. Disable `orchestrator-mode` (`bb plugin disable orchestrator-mode`) before enabling `oh-my-bb`.
 
 Requires BB 0.44+ and Plugin SDK 0.5.29+. Forked from [bb-plugin-orchestrator-mode](https://github.com/MacHatter1/bb-plugin-orchestrator-mode) (v0.1.4) and licensed under MIT.

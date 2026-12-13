@@ -37,8 +37,8 @@ jobs:
 
       # `bb plugin build` does not require a running BB server.
       # Rather than adding the ~120 MB `bb-app` package to devDependencies and
-      # bloating local installs/lockfiles, CI invokes `bb-app`'s `bb` binary on
-      # demand with `npx`. If you prefer pinning the exact CLI version in CI,
-      # pin `bb-app@<version>` below or add `bb-app` to devDependencies.
+      # bloating local installs/lockfiles, CI invokes a pinned `bb-app` release
+      # on demand with `npx`. Bump the version below when targeting a newer BB
+      # CLI release.
       - name: Build plugin bundles
-        run: npx --yes --package=bb-app bb plugin build
+        run: npx --yes --package=bb-app@0.52.0 bb plugin build

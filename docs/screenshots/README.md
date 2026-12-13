@@ -1,7 +1,12 @@
 # Screenshot notes
 
-Real BB renders, captured on 1 October 2026 with this plugin installed from
-this checkout (`bb plugin install path:$PWD`).
+Inherited BB renders from the upstream
+[bb-plugin-orchestrator-mode](https://github.com/MacHatter1/bb-plugin-orchestrator-mode)
+repository, originally captured on 1 October 2026 against upstream
+`orchestrator-mode` (not from a local `oh-my-bb` install). They are kept here
+for README illustration only and are not listed in `bbMarketplace.screenshots`;
+recapture fresh images after installing `oh-my-bb` (with `orchestrator-mode`
+disabled) before adding marketplace screenshots.
 
 Each image is a full browser viewport at 1440×900 CSS pixels, device pixel
 ratio 2, so the files are 2880 px wide. Nothing was drawn, mocked or composited.

@@ -991,14 +991,14 @@ describe("the contract", () => {
     expect(text).toContain("quoted stdin heredocs are delegation");
   });
 
-  it.each(["thr_z5wtd7fibg", "thr_3fuxqgieyy"])(
+  it.each(["thr_example1", "thr_example2"])(
     "allows worker follow-up messaging to %s as delegation",
     (threadId) => {
       const command = `bb thread tell ${threadId} --model grok-4.7 --mode steer --message-file -`;
       expect(isReadOnlyCommand(command)).toBe(false);
       expect(classifyRow(row({ id: threadId, workKind: "command", command }), {
         allowReadCommands: false,
-        workerThreadIds: ["thr_z5wtd7fibg", "thr_3fuxqgieyy"],
+        workerThreadIds: ["thr_example1", "thr_example2"],
       })).toBeNull();
     },
   );

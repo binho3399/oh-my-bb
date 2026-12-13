@@ -4,9 +4,9 @@ This checklist reflects the BB public marketplace contract (`publish-a-plugin`
 and `bb-plugin-authoring` specifications). Listing on
 <https://getbb.app/marketplace> (`bb-community`) is self-service: there is no
 pull request and no manual review. A crawler discovers opted-in repositories or
-npm packages, reads all listing fields from the latest stable release, and
-refreshes the catalog about every 30 minutes. Every community listing displays
-**"Not reviewed by BB"**.
+npm packages and reads all listing fields from the latest stable release; the
+listing appears within about 30 minutes of the release. Every community listing
+displays **"Not reviewed by BB"**.
 
 Status markers below reflect the current state of this local repository:
 - `[x]` Done locally
@@ -69,7 +69,7 @@ Every marketplace listing field comes from files inside the release:
 | --- | --- | --- | --- | --- |
 | `id` | `package.json` `name` via `derive-plugin-id.mjs` | Required | [x] Done | `oh-my-bb` (from `bb-plugin-oh-my-bb`) |
 | `display name` | `bb.name` | Required | [x] Done | `oh-my-bb` (short product name; no "plugin" word) |
-| `description` | `bb.description` | Required | [x] Done | 129 chars (< 140), starts with a verb, concrete nouns/verbs, no banned adjectives |
+| `description` | `bb.description` | Required | [x] Done | 127 chars (< 140), verb-first, outcome-focused, no banned adjectives |
 | `icon` | `bb.branding.icon` | Required (or `logo.light`) | [x] Done | `./assets/icon.svg` |
 | `tags` | `keywords` | Required for npm; recommended for GitHub | [x] Done | Includes `bb-plugin` plus 8 kebab-case tags (≤ 32 chars, ≤ 10 kept; `bb-plugin`/`bb`/`bb-plugins` dropped automatically) |
 | `category` | `bbMarketplace.category` | Recommended (unknown ID is an error; missing lists uncategorized) | [x] Done | `tasks-and-workflows` |
@@ -121,7 +121,7 @@ Notes:
 - [x] `npm test` (`vitest run`) passes all tests.
 - [x] `npm run build` (`bb plugin build`) succeeds cleanly.
 - [x] `bb plugin publish --check` (`npm run release:check`) reports **zero local-fixable errors** (only remote-dependent checks remain until GitHub repo/topic/tag exist).
-- [ ] Re-run `bb plugin publish --check --source github` after adding the `origin` remote and topic to confirm **0 errors** before pushing the tag.
+- [ ] Re-run `bb plugin publish --check` after creating the public GitHub repository and adding the `bb-plugin` topic to confirm **0 errors** before pushing the tag.
 
 ---
 
@@ -134,7 +134,7 @@ Before executing any remote mutation, confirm the exact GitHub account, reposito
 *(The local `origin` remote is already configured to `https://github.com/binho3399/oh-my-bb.git`; adjust if publishing under a different `OWNER`.)*
 
 ```sh
-gh repo create OWNER/oh-my-bb --public --description "Delegate every unit of work from a BB thread to child workers with per-unit model pins, review verdicts, and a timeline watchdog."
+gh repo create OWNER/oh-my-bb --public --description "Keep a BB thread planning and reviewing while child workers execute every edit and command, stopping drift back to direct work."
 ```
 
 *(Substitute `OWNER` with your GitHub login, e.g. `binho3399`.)*
@@ -168,7 +168,8 @@ git ls-remote --tags https://github.com/OWNER/oh-my-bb.git
 
 ## 7. Verify Marketplace Indexing (`report.json`)
 
-The crawler runs about every **30 minutes** and publishes one verdict per source at
+The listing appears within about **30 minutes** of the release, and the crawler
+publishes one verdict per source at
 <https://getbb.app/marketplace/index/v1/report.json>. The lookup key is
 `github:OWNER/REPO` (or `github:OWNER/REPO/SUBDIR` / `npm:PACKAGE`).
 

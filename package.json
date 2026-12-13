@@ -2,7 +2,7 @@
   "name": "bb-plugin-oh-my-bb",
   "version": "0.1.0",
   "type": "module",
-  "description": "Delegate every unit of work from a BB thread to child workers with per-unit model pins, review verdicts, and a timeline watchdog.",
+  "description": "Keep a BB thread planning and reviewing while child workers execute every edit and command, stopping drift back to direct work.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -29,7 +29,7 @@
   },
   "bb": {
     "name": "oh-my-bb",
-    "description": "Delegate every unit of work from a BB thread to child workers with per-unit model pins, review verdicts, and a timeline watchdog.",
+    "description": "Keep a BB thread planning and reviewing while child workers execute every edit and command, stopping drift back to direct work.",
     "branding": {
       "icon": "./assets/icon.svg",
       "experimental_icons": {

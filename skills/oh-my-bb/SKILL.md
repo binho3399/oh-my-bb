@@ -10,12 +10,15 @@ per-thread orchestrator switch. While it is on, that thread does not do the
 work. It reads, plans, asks, delegates and reports, and every unit of actual
 work goes to a worker thread.
 
-> **Conflict notice:** `oh-my-bb` intentionally keeps the `orchestrator_delegate`
-> and `orchestrator_review` tool names and the `bb orchestrator-mode` CLI
-> namespace for drop-in workflow compatibility. Do not enable `oh-my-bb`
-> alongside upstream `orchestrator-mode` at the same time. Use
-> `bb plugin disable orchestrator-mode` before enabling `oh-my-bb` (and manage
-> this plugin with `bb plugin enable|disable|reload|logs|remove oh-my-bb`).
+> **Runtime conflict notice:** `oh-my-bb` intentionally keeps the
+> `orchestrator_delegate` and `orchestrator_review` tool names and the
+> `bb orchestrator-mode` CLI namespace for drop-in workflow compatibility.
+> Across plugins, BB keeps the earlier plugin's tool registrations: if
+> `orchestrator-mode` is enabled first, `oh-my-bb`'s duplicate tools are dropped
+> and BB shows the reason in `oh-my-bb`'s plugin status detail. Always disable
+> `orchestrator-mode` first (`bb plugin disable orchestrator-mode`) before
+> enabling `oh-my-bb` (and manage this plugin with
+> `bb plugin enable|disable|reload|logs|remove oh-my-bb`).
 
 ## Recognise it
 

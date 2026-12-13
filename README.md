@@ -7,7 +7,7 @@
 ### Keep the plan here. Send the work to worker threads.
 
 A hardened fork of [Orchestrator Mode](https://github.com/MacHatter1/bb-plugin-orchestrator-mode) (v0.1.4) packaged under the `oh-my-bb` BB plugin ID.<br>
-Delegate every unit of work from a BB thread to child workers with per-unit model pins, review verdicts, and a timeline watchdog.
+Keep a BB thread planning and reviewing while child workers execute every edit and command, stopping drift back to direct work.
 
 ![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)
 ![bb ≥ 0.44](https://img.shields.io/badge/bb-%E2%89%A5%200.44-0891b2)
@@ -36,13 +36,15 @@ Delegate every unit of work from a BB thread to child workers with per-unit mode
 > for capturing fresh `oh-my-bb` marketplace screenshots after installing the plugin.
 
 > [!WARNING]
-> **Conflicts with `orchestrator-mode`:** `oh-my-bb` uses its own plugin ID
-> (`oh-my-bb`) so it does not collide on the BB marketplace, but intentionally
+> **Runtime conflict with `orchestrator-mode`:** `oh-my-bb` uses its own plugin
+> ID (`oh-my-bb`) so it does not collide on the BB marketplace, but intentionally
 > keeps the `orchestrator_delegate` and `orchestrator_review` tool names and
 > the `bb orchestrator-mode` CLI namespace for drop-in workflow compatibility.
-> **Do not enable `oh-my-bb` alongside `orchestrator-mode` at the same time.**
-> Disable upstream first (`bb plugin disable orchestrator-mode`) before enabling
-> `oh-my-bb`.
+> Across plugins, BB keeps the earlier plugin's tool registrations: if
+> `orchestrator-mode` is enabled first, `oh-my-bb`'s duplicate tools are dropped
+> and BB shows the reason in `oh-my-bb`'s plugin status detail. **Disable
+> `orchestrator-mode` before enabling `oh-my-bb`** (`bb plugin disable
+> orchestrator-mode`).
 
 ## The problem
 
@@ -143,9 +145,12 @@ Or once published on GitHub:
 bb plugin install https://github.com/binho3399/oh-my-bb
 ```
 
-If upstream `orchestrator-mode` is installed, disable or remove it first so the
-shared tool names (`orchestrator_delegate`, `orchestrator_review`) and CLI
-namespace (`bb orchestrator-mode`) do not conflict:
+If upstream `orchestrator-mode` is installed, disable or remove it **before**
+enabling `oh-my-bb`. Because BB keeps the earlier plugin's tool registrations on
+name collisions, enabling `oh-my-bb` while `orchestrator-mode` is already active
+causes `oh-my-bb`'s duplicate `orchestrator_delegate` and `orchestrator_review`
+tools to be dropped (with the reason shown in `oh-my-bb`'s plugin status detail)
+and collides on the `bb orchestrator-mode` CLI namespace:
 
 ```sh
 bb plugin disable orchestrator-mode
