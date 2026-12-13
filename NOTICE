@@ -1,0 +1,11 @@
+oh-my-bb
+
+This software is a fork of bb-plugin-orchestrator-mode (version 0.1.4):
+  Upstream repository: https://github.com/MacHatter1/bb-plugin-orchestrator-mode
+  Original copyright:  Copyright (c) 2026 MacHatter1
+  License:             MIT License (see LICENSE)
+
+Modifications in oh-my-bb include security and reliability audit fixes,
+watchdog classifier hardening, capability-aware settings and permission
+validation, state-pruning guarantees, and packaging under the `oh-my-bb`
+BB plugin identity.

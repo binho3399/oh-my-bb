@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <polygon points="12,2.5 16.2,6.2 12,9.9 7.8,6.2" />
+  <path d="M12 9.9v4.1" />
+  <path d="M5.5 14h13" />
+  <path d="M5.5 14v2.6M12 14v2.6M18.5 14v2.6" />
+  <circle cx="5.5" cy="19.1" r="2.2" fill="currentColor" stroke="none" />
+  <circle cx="12" cy="19.1" r="2.2" fill="currentColor" stroke="none" />
+  <circle cx="18.5" cy="19.1" r="2.2" fill="currentColor" stroke="none" />
+</svg>

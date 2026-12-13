@@ -1,0 +1,164 @@
+/* bb-plugin-oh-my-bb — frontend styles.
+ *
+ * Colors come from the host theme's live CSS variables via Tailwind token
+ * classes. These rules style the mode indicator and controls, not the user's
+ * editable draft.
+ */
+
+.orch-split {
+  display: inline-flex;
+  align-items: center;
+}
+
+.orch-split .orch-toggle {
+  position: relative;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.orch-toggle__badge {
+  position: absolute;
+  top: 0.2rem;
+  right: 0.2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 999px;
+  background: var(--primary, currentColor);
+  pointer-events: none;
+}
+
+.orch-toggle__badge[data-enforcement="instruct"] {
+  opacity: 0.55;
+}
+
+.orch-toggle__badge[data-enforcement="block"] {
+  box-shadow: 0 0 0 1.5px var(--background, #fff);
+}
+
+.orch-toggle__badge:not([data-violations="0"]) {
+  top: 0.1rem;
+  right: 0.05rem;
+  min-width: 0.9rem;
+  height: 0.9rem;
+  padding: 0 0.2rem;
+  font-size: 0.6rem;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--destructive, #b91c1c);
+  color: var(--destructive-foreground, #fff);
+  opacity: 1;
+}
+
+.orch-compact-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  line-height: 1.1rem;
+  color: var(--muted-foreground, currentColor);
+}
+
+.orch-compact-status__dot {
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 999px;
+  background: var(--primary, currentColor);
+}
+
+.orch-compact-status:not([data-violations="0"]) .orch-compact-status__dot {
+  background: var(--destructive, #b91c1c);
+}
+
+.orch-compact-status__count {
+  font-weight: 600;
+  color: var(--destructive, #b91c1c);
+}
+
+.orch-details {
+  position: relative;
+  display: inline-flex;
+  height: 2rem;
+}
+
+.orch-details__trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.125rem;
+  height: 2rem;
+  padding: 0;
+  border-radius: 0 0.375rem 0.375rem 0;
+  color: var(--muted-foreground, currentColor);
+  opacity: 0.75;
+}
+
+.orch-details__trigger:hover,
+.orch-details__trigger[aria-expanded="true"] {
+  opacity: 1;
+  background: var(--accent, rgba(128, 128, 128, 0.15));
+}
+
+.orch-details__dot {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.1rem;
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 999px;
+  background: var(--destructive, #b91c1c);
+}
+
+.orch-details__panel {
+  /* Portalled to document.body; left/bottom are set inline from the trigger. */
+  position: fixed;
+  z-index: 2147483000;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  width: 18rem;
+  max-width: 80vw;
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  background-color: var(--popover, var(--background, #fff));
+  opacity: 1;
+  color: var(--popover-foreground, var(--foreground, inherit));
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  font-size: 0.75rem;
+  line-height: 1.1rem;
+}
+
+.orch-details__panel:focus {
+  outline: none;
+}
+
+.orch-details__panel:focus-visible {
+  outline: 2px solid var(--ring, currentColor);
+  outline-offset: 2px;
+}
+
+.orch-details__title {
+  display: flex;
+  gap: 0.375rem;
+  font-weight: 600;
+}
+
+.orch-details__detail {
+  opacity: 0.78;
+}
+
+.orch-details__acts {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.orch-toggle[aria-pressed="true"] {
+  color: var(--primary, currentColor);
+}
