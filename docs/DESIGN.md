@@ -292,9 +292,16 @@ Caller and worker security checks guard delegation, mode toggles and state write
 - `scope --project <id> --clear-worker` clears only the project's worker
   execution and fallback, keeping project presets. The `worker` CLI refuses
   conflicting flag combinations (`--clear-all` with any other flag; `--clear`
-  with execution/fallback/preset flags; `--preset` with `--clear-preset` or
-  fallback flags; `--clear-preset` with execution/fallback flags;
-  `--clear-fallback` with `--fallback-*`).
+  with execution/fallback/preset flags; `--preset` with `--clear-preset`;
+  `--clear-preset` with execution/fallback flags; `--clear-fallback` with
+  `--fallback-*`). With `--preset <name>`, execution and fallback flags
+  (`--fallback-provider`, `--fallback-model`, `--fallback-permission`,
+  `--clear-fallback`) apply to that named preset (creating it if missing;
+  the merged fallback must include both `--fallback-provider` and
+  `--fallback-model` — so a single `--fallback-*` flag may patch an existing
+  fallback, while an incomplete patch with no stored fallback fails with
+  `invalid_fallback` for both worker-level and per-preset fallbacks — and
+  clearing the fallback on a fallback-only preset removes the empty preset).
 
 Optional `provider` (alias `providerId`) and `model` pins (CLI: `--provider`
 and `--model`) are trimmed and validated at the input boundary. Conflicting
@@ -305,12 +312,31 @@ through presets, scoped worker settings and BB's defaults. The plugin checks
 its provider/model catalog and BB validates availability. Provider
 permission-mode support (`capabilities.permissionModes`) is also validated on
 config writes (`worker` CLI, `scope --project`, and the `set_worker_execution`
-and `set_project_worker` settings RPCs) and at delegation and fallback retry
-time: an unsupported `permissionMode` is refused with an error naming the
-context (such as `worker execution`, `worker fallback`, `preset "<name>"` or
-`fallback`) and the provider's supported modes. If provider capabilities cannot
-be read (or the provider reports none), the call is allowed and a warning is
-logged so transient host failures do not block writes or delegations. A failed
+and `set_project_worker` settings RPCs — validating every effective preset
+after merging project overrides over Global) and at delegation and fallback
+retry time: saving a fallback verifies that the merged fallback's `model`
+belongs to its `providerId` once the catalog is known and validates its
+effective retry permission against the fallback provider's supported modes —
+for a preset fallback, `fallback.permissionMode`, else the preset's
+`permissionMode`, else the worker's `permissionMode`; for a worker-level
+fallback, `fallback.permissionMode`, else the worker's `permissionMode`, and
+for each preset without its own fallback, `workerFallback.permissionMode`, else
+the preset's `permissionMode`, else the worker's `permissionMode` — and an
+unsupported `permissionMode` is refused with an error naming the context
+(such as `worker execution`, `worker fallback`, `preset "<name>"`, or
+`preset "<name>" fallback`) and the provider's supported modes. Warnings are logged, returned in optional RPC
+`warnings`, and printed as `Warning:` lines on `stderr` in CLI output (both
+text and `--json` modes, for reads and writes alike, keeping `stdout` pure) in
+non-blocking cases: when the provider catalog cannot be read while saving a
+new or changed fallback (skipping model-to-provider verification), when an
+unrelated write re-saves an unchanged stored `(providerId, model)` pair whose
+provider is currently unavailable or unlisted (skipping catalog verification
+and, when the effective `permissionMode` is also unchanged, skipping the
+capability check for that preserved pair), and when provider capabilities
+cannot be read or a provider reports no supported `permissionModes` (skipping
+`permissionMode` verification), so transient host failures, unavailable
+providers, or capability-less providers do not block writes or delegations.
+Newly entered or changed `permissionMode` values keep the fail-closed rule. A failed
 spawn creates no delegation record and is never retried unpinned; a configured
 retry target may still apply. After a spawn succeeds, recording the worker in
 KV retries once on write failure and throws `StateWriteError` (which is not
@@ -327,11 +353,67 @@ brief is sent to the worker. Hidden workers are omitted from the sidebar; the
 delegation result still identifies their thread.
 
 A delegation may name a stored execution preset, which is applied under the
-call's own arguments and over the worker execution. A preset is partial by
-design: it only loses the ids the catalog no longer lists, and the provider
-follows whichever model the preset names. The `presets` and `fallback` keys are
-stripped before anything reaches `threads.spawn`, because they are this plugin's
-own bookkeeping rather than spawn fields.
+call's own arguments and over the worker execution. Each preset
+(`WorkerPresetExecution`) is partial by design and may also store its own
+optional `fallback` retry target (`presets.<name>.fallback`, requiring both
+provider and model when set; empty fallback objects count as unset and are
+dropped on save, and `reasoningLevel` and `serviceTier` are stripped from
+preset fallbacks both on load/sanitize and across all write paths —
+`set_worker_execution` and `set_project_worker` RPCs, CLI, and Settings — so
+retries always keep the lane's reasoning even if storage was hand-edited).
+Load-time stripping sanitizes the in-memory config without rewriting KV storage
+until the next explicit write. On load, when a stored execution or fallback
+names both `providerId` and `model` in the same record and that provider is
+currently unavailable or not listed in the catalog, the explicit pair is kept
+exactly as stored with a warning rather than reassigned to another provider
+(at every level: worker, worker fallback, preset, preset fallback, and project
+scope); `worker`, `status`, and `scope` (`--global` / `--project`) CLI output
+(inline `(provider unavailable)` / `(provider not in catalog)` markers in text
+output — and in the `worker` description string inside `scope --json` — plus
+`Warning:` lines on `stderr` across reads and writes in both text and `--json`
+modes so `worker --json`, `status --json`, and `scope --json` keep their pure
+base JSON shapes on `stdout`) and Settings UI badges surface kept unavailable
+pairs on read without needing a save. When the provider is
+available, a retired model is dropped — dropping a retired preset fallback
+while keeping valid preset execution. Whenever `providerId` offers `model`,
+`reconcile` keeps that `providerId` — including when multiple providers share
+the same model id or across a cross-source merge (such as a per-call model,
+model-only fallback, or project/global merge where `providerId` and `model`
+come from different layers); it moves to the model's first catalog owner only
+for a model-only entry or when the named `providerId` does not offer the model
+(a legacy mismatch on an available provider, or a cross-source merge against an
+unavailable or incompatible provider). Save-time validation
+(`validateWorkerConfig`), project resolution (`workerFor`), and delegation
+(`orchestrator_delegate`) all share `effectivePrimaryExecution`
+(`mergeExecutionLayers` + `reconcile` over global worker → project worker →
+preset → call) so preset permission checks on save cannot drift from runtime
+delegation. At use time, whenever a delegation call names a
+`provider`/`providerId` or `model`, the resulting primary is validated
+pre-spawn (outside the fallback retry catch) so invalid or incompatible call
+overrides fail closed without spawning or retrying on the fallback;
+spawn-failure-then-fallback applies only to stored configuration the call did
+not override. A stored primary on an unavailable provider fails the spawn and
+retries on the configured fallback, while any refusal or failure inside
+`retryOnFallback` (unavailable fallback provider, unsupported fallback
+permission mode, failed retry spawn, or failed superseded-state write) routes
+through one helper that appends the failed primary worker's thread ID when one
+ran (so a verdict can still be recorded), plus the already-running retry
+worker's thread ID when the retry spawned before the superseded-state write
+failed, or the primary's start-failure reason when the primary never started,
+rather than switching providers. When a delegation naming a preset fails,
+`fallbackFor(workerConfig, preset)` selects the preset's own fallback if
+non-empty and otherwise the worker-level fallback; `retryOnFallback` merges it
+over the primary attempt's execution using source-aware layer merging
+(`mergeExecutionLayers` + `reconcile`), preserving the lane's reasoning level
+and permission mode unless the fallback sets them and never leaving a
+model-only fallback pinned to an unavailable primary provider. In project scope
+(`workerFor`), a project-defined preset replaces the global preset of the same
+kind as a whole, including its fallback (no field-wise inheritance): a project
+preset without its own fallback therefore retries on the effective worker-level
+fallback rather than the global preset's fallback. The `presets` key and both
+top-level and per-preset `fallback` keys are stripped before anything reaches
+`threads.spawn`, because they are this plugin's own bookkeeping rather than
+spawn fields.
 
 When a failed primary worker is retried on the fallback, its delegation record
 is marked `supersededBy` the retry thread ID so it no longer owes a verdict.
@@ -383,8 +465,9 @@ wrong; the two shape settings swap sections and project rules append one.
 
 `configure` truncates dynamic instructions at 4096 characters, so the budget is
 an invariant rather than a hope: the budget test builds the largest contract
-every combination of the two can produce — the longest model id the catalog accepts, presets in
-every kind, five reminders, an appended section at the cap — and asserts it fits
-and that the tail survives. That test is what sets the append cap, and the
-render clamps the append as its last resort rather than handing BB a block it
-would cut.
+every combination of the two can produce — the longest model id the catalog
+accepts, presets in every kind (including per-preset fallbacks, which add one
+sentence to `workerBudget`), five reminders, an appended section at the cap —
+and asserts it fits and that the tail survives. That test is what sets the
+append cap, and the render clamps the append as its last resort rather than
+handing BB a block it would cut.

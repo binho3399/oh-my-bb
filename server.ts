@@ -51,11 +51,16 @@ import {
   buildReviewNudge,
   buildVerifierBrief,
   classifyRow,
+  cleanPresets,
   defaultAppliesTo,
+  executionFields,
   extractProviderPermissionModes,
+  fallbackFor,
   isEnforcementLevel,
+  isNonEmptyExecution,
   isOneOf,
   pinnedFieldList,
+  presetFallbackFields,
   readMirror,
   truncateHeadTail,
   writeMirror,
@@ -69,6 +74,7 @@ import {
   type Violation,
   type WorkerCatalog,
   type WorkerConfig,
+  type WorkerPresetExecution,
   type WorkerPresetName,
   type ContractPresetId,
   type WorkRowLike,
@@ -269,12 +275,22 @@ const workerExecutionSchema = z.object({
   permissionMode: z.enum(PERMISSION_MODES).optional(),
 });
 
+/** One preset's execution, optionally carrying its own retry target. */
+const workerPresetExecutionSchema = workerExecutionSchema.extend({
+  fallback: workerExecutionSchema.optional(),
+});
+
 /** The stored configuration: the execution, the retry target, the presets. */
 const workerConfigSchema = workerExecutionSchema.extend({
   fallback: workerExecutionSchema.optional(),
   presets: z
-    .partialRecord(z.enum(WORKER_PRESETS), workerExecutionSchema)
+    .partialRecord(z.enum(WORKER_PRESETS), workerPresetExecutionSchema)
     .optional(),
+});
+
+/** Write response for global worker config, carrying any non-blocking validation warnings. */
+const workerConfigWriteSchema = workerConfigSchema.extend({
+  warnings: z.array(z.string()).optional(),
 });
 
 /** The enforcement union as a zod enum, shared by the state shape and the writes. */
@@ -369,6 +385,11 @@ const projectWorkerSchema = z.object({
 });
 export type ProjectWorkerDto = z.infer<typeof projectWorkerSchema>;
 
+/** Write response for project worker config, carrying any non-blocking validation warnings. */
+const projectWorkerWriteSchema = projectWorkerSchema.extend({
+  warnings: z.array(z.string()).optional(),
+});
+
 /** The contract text, the project rules appended to it, and the room left. */
 const contractSchema = z.object({ text: z.string(), extra: z.string(), limit: z.number() });
 export type ContractDto = z.infer<typeof contractSchema>;
@@ -409,7 +430,7 @@ export const rpcContract = defineRpcContract({
   get_worker_execution: { input: z.null(), output: workerConfigSchema },
   set_worker_execution: {
     input: workerConfigSchema.nullable(),
-    output: workerConfigSchema,
+    output: workerConfigWriteSchema,
   },
   get_project_worker: {
     input: projectIdSchema.strict(),
@@ -417,7 +438,7 @@ export const rpcContract = defineRpcContract({
   },
   set_project_worker: {
     input: z.object({ projectId: z.string().min(1).max(120), config: workerConfigSchema.nullable() }).strict(),
-    output: projectWorkerSchema,
+    output: projectWorkerWriteSchema,
   },
   get_project_rules: {
     input: projectIdSchema.strict(),
@@ -510,6 +531,10 @@ function asScanRows(rows: unknown): ScanRow[] {
  */
 interface LoadedWorkerCatalog {
   catalog: WorkerCatalog;
+  /** All models offered by each available provider (preserves models shared across providers). */
+  providerModels: Record<string, ReadonlySet<string>>;
+  /** Providers reported by the SDK with `available: false`. */
+  unavailableProviders: ReadonlySet<string>;
   permissionModes: Record<string, readonly PermissionMode[]>;
 }
 
@@ -523,18 +548,26 @@ async function loadWorkerCatalog(bb: BbPluginApi, signal: AbortSignal): Promise<
   const permissionModes = extractProviderPermissionModes(system.providers);
   const providers: string[] = [];
   const models: WorkerModelOption[] = [];
+  const providerModels: Record<string, ReadonlySet<string>> = {};
+  const unavailableProviders = new Set<string>();
   for (const provider of system.providers) {
-    if (!provider.available) continue;
+    if (!provider.available) {
+      unavailableProviders.add(provider.id);
+      continue;
+    }
     providers.push(provider.id);
     signal.throwIfAborted();
     const response = await whileActive(bb.sdk.providers.models({ providerId: provider.id }), signal);
     if (response.modelLoadError) throw new Error(`Provider ${provider.id}: ${response.modelLoadError.code}`);
+    const offered = new Set<string>();
     for (const model of response.models) {
+      offered.add(model.id);
       if (models.some((existing) => existing.id === model.id)) continue;
       models.push({ id: model.id, providerId: provider.id });
     }
+    providerModels[provider.id] = offered;
   }
-  return { catalog: { providers, models }, permissionModes };
+  return { catalog: { providers, models }, providerModels, unavailableProviders, permissionModes };
 }
 
 /** Stop consumers on service abort; observe late SDK results without using a
@@ -577,6 +610,8 @@ export default async function plugin(bb: BbPluginApi) {
   /** Stop in-flight consumers before the plugin context becomes stale. */
   let disposed = false;
   let catalog: WorkerCatalog = { providers: [], models: [] };
+  let providerModels: Record<string, ReadonlySet<string>> = {};
+  let unavailableProviders: ReadonlySet<string> = new Set();
   let providerPermissionModes: Record<string, readonly PermissionMode[]> = {};
   let catalogReady = false;
 
@@ -705,6 +740,33 @@ export default async function plugin(bb: BbPluginApi) {
     return execution;
   }
 
+  /** Reconcile a preset's execution and its optional fallback, stripping `reasoningLevel` and `serviceTier` from preset fallbacks on write. */
+  function reconcilePreset(preset: WorkerPresetExecution): WorkerPresetExecution {
+    const exec = reconcile(executionOf(preset), true);
+    const strippedFallback = isNonEmptyExecution(preset.fallback)
+      ? presetFallbackFields(preset.fallback)
+      : undefined;
+    const fallback = isNonEmptyExecution(strippedFallback)
+      ? reconcile(strippedFallback, true)
+      : undefined;
+    return {
+      ...exec,
+      ...(fallback === undefined ? {} : { fallback }),
+    };
+  }
+
+  /** Reconcile every preset entry and drop any that end up empty, or return `undefined` when none remain. */
+  function reconcilePresets(presets: WorkerConfig["presets"]): WorkerConfig["presets"] {
+    if (presets === undefined) return undefined;
+    const entries: Partial<Record<WorkerPresetName, WorkerPresetExecution>> = {};
+    for (const [name, preset] of Object.entries(presets)) {
+      if (!isOneOf(WORKER_PRESETS, name) || preset === undefined) continue;
+      const reconciled = reconcilePreset(preset);
+      if (Object.keys(reconciled).length > 0) entries[name] = reconciled;
+    }
+    return Object.keys(entries).length === 0 ? undefined : entries;
+  }
+
   /**
    * Resolve one stored id. A blank one means "not set"; a value the live
    * catalog no longer lists is dropped with a warning rather than spawned,
@@ -725,21 +787,151 @@ export default async function plugin(bb: BbPluginApi) {
     return value;
   }
 
+  /** True when `providerId` is currently listed as available in the discovered catalog. */
+  function isProviderAvailable(providerId: string): boolean {
+    return catalog.providers.includes(providerId);
+  }
+
+  /** Human-readable reason why `providerId` is absent from `catalog.providers`. */
+  function providerUnavailableDetail(providerId: string): string {
+    return unavailableProviders.has(providerId)
+      ? "is currently unavailable"
+      : "is not in the current catalog";
+  }
+
+  /** True when both executions carry the exact same explicit `(providerId, model)` pair. */
+  function sameProviderModelPair(
+    a: WorkerExecution | undefined,
+    b: WorkerExecution | undefined,
+  ): boolean {
+    return (
+      a !== undefined &&
+      b !== undefined &&
+      a.providerId !== undefined &&
+      a.model !== undefined &&
+      a.providerId === b.providerId &&
+      a.model === b.model
+    );
+  }
+
+  /** True when `exec` names both `providerId` and `model`, and that provider is not currently available/listed. */
+  function isUnavailableExplicitPair(
+    exec: WorkerExecution | undefined,
+  ): exec is WorkerExecution & { providerId: string; model: string } {
+    return (
+      catalogReady &&
+      exec !== undefined &&
+      exec.providerId !== undefined &&
+      exec.model !== undefined &&
+      !isProviderAvailable(exec.providerId)
+    );
+  }
+
+  /** True when `next` preserves the exact unavailable `(providerId, model)` pair already stored in `prev`. */
+  function isUnchangedUnavailablePair(
+    next: WorkerExecution | undefined,
+    prev: WorkerExecution | undefined,
+  ): next is WorkerExecution & { providerId: string; model: string } {
+    return isUnavailableExplicitPair(next) && sameProviderModelPair(next, prev);
+  }
+
+  /** True when the discovered catalog lists `model` under `providerId`. */
+  function providerOffersModel(providerId: string, model: string): boolean {
+    return providerModels[providerId]?.has(model) === true;
+  }
+
+  /** All providers in the discovered catalog that offer `model`, in catalog order. */
+  function providersForModel(model: string): string[] {
+    const owners: string[] = [];
+    for (const providerId of catalog.providers) {
+      if (providerOffersModel(providerId, model)) owners.push(providerId);
+    }
+    return owners;
+  }
+
   /**
-   * Keep provider and model coherent. A model belongs to exactly one provider,
-   * so naming a provider that does not serve the chosen model would guarantee a
-   * failed start; the model wins and the mismatch is logged.
+   * Merge execution layers in precedence order (lowest to highest) while
+   * tracking whether the final `providerId` and `model` originated from the
+   * exact same layer. Only a same-source explicit pair may keep an unavailable
+   * provider across `reconcile`.
    */
-  function reconcile(exec: WorkerExecution): WorkerExecution {
+  function mergeExecutionLayers(
+    ...layers: (WorkerExecution | undefined)[]
+  ): { exec: WorkerExecution; sameSourcePair: boolean } {
+    const exec: WorkerExecution = {};
+    let providerSource: number | null = null;
+    let modelSource: number | null = null;
+    layers.forEach((layer, index) => {
+      if (layer === undefined) return;
+      const fields = executionFields(layer);
+      if (fields.providerId !== undefined) providerSource = index;
+      if (fields.model !== undefined) modelSource = index;
+      Object.assign(exec, fields);
+    });
+    return {
+      exec,
+      sameSourcePair:
+        providerSource !== null && modelSource !== null && providerSource === modelSource,
+    };
+  }
+
+  /**
+   * Keep provider and model coherent. When `providerId` offers `model` — even
+   * across a cross-source merge or when multiple providers share the model id —
+   * or when `preserveUnavailablePair` is true (both ids came from the same
+   * stored record) and the named provider is not currently available/listed in
+   * the catalog, keep `providerId` untouched. Move to the model's first catalog
+   * owner only for a model-only execution or when the named provider does not
+   * serve the model (a legacy mismatch on an available provider, or a
+   * cross-source merge against an unavailable or incompatible provider).
+   */
+  function reconcile(
+    exec: WorkerExecution,
+    preserveUnavailablePair = false,
+    logMismatch = true,
+  ): WorkerExecution {
     if (exec.model === undefined) return exec;
+    if (exec.providerId !== undefined) {
+      if (providerOffersModel(exec.providerId, exec.model)) {
+        return exec;
+      }
+      if (preserveUnavailablePair && catalogReady && !isProviderAvailable(exec.providerId)) {
+        return exec;
+      }
+    }
     const owner = catalog.models.find((option) => option.id === exec.model)?.providerId;
     if (owner === undefined || owner === exec.providerId) return exec;
-    if (exec.providerId !== undefined) {
+    if (exec.providerId !== undefined && logMismatch) {
       bb.log.warn(
         `worker provider ${exec.providerId} does not serve ${exec.model}; using ${owner}`,
       );
     }
     return { ...exec, providerId: owner };
+  }
+
+  /**
+   * Resolve the effective primary execution for a worker/preset/call stack by
+   * merging layers in precedence order (`globalWorker` -> `projectWorker` ->
+   * `presetExec` -> `callExec`) and reconciling provider/model coherence.
+   * Shared by `validateWorkerConfig`, `workerFor`, and `orchestrator_delegate`
+   * so save-time validation and runtime execution cannot drift.
+   */
+  function effectivePrimaryExecution(
+    layers: {
+      globalWorker?: WorkerExecution;
+      projectWorker?: WorkerExecution;
+      presetExec?: WorkerExecution;
+      callExec?: WorkerExecution;
+    },
+    logMismatch = true,
+  ): WorkerExecution {
+    const merged = mergeExecutionLayers(
+      layers.globalWorker,
+      layers.projectWorker,
+      layers.presetExec,
+      layers.callExec,
+    );
+    return reconcile(merged.exec, merged.sameSourcePair, logMismatch);
   }
 
   /** Put a validated global record into the mirror the synchronous paths read. */
@@ -803,6 +995,22 @@ export default async function plugin(bb: BbPluginApi) {
     return Number.isFinite(cap) && cap >= 0 ? Math.floor(cap) : fallback;
   }
 
+  /** Sanitize a worker-level or preset-level fallback target against the live catalog. */
+  function sanitizeFallback(raw: unknown, stripReasoningAndTier = false): WorkerExecution | undefined {
+    if (raw === undefined || raw === null || typeof raw !== "object") return undefined;
+    const sanitizedRaw = sanitizeExecution(raw as Record<string, unknown>);
+    const sanitized = stripReasoningAndTier ? presetFallbackFields(sanitizedRaw) : sanitizedRaw;
+    // A model-only saved fallback may acquire its provider at discovery.
+    // Only discard incomplete targets once the catalog is authoritative.
+    if (
+      Object.keys(sanitized).length === 0 ||
+      (catalogReady && (sanitized.providerId === undefined || sanitized.model === undefined))
+    ) {
+      return undefined;
+    }
+    return sanitized;
+  }
+
   /**
    * The stored worker configuration, with any id the live catalog no longer
    * lists dropped. The store is written by this plugin's own surfaces, so an
@@ -812,41 +1020,62 @@ export default async function plugin(bb: BbPluginApi) {
     if (stored === null || typeof stored !== "object") return {};
     const record = stored as Record<string, unknown>;
     const execution = sanitizeExecution(record);
-    const fallback =
-      record.fallback === undefined || record.fallback === null
-        ? undefined
-        : sanitizeExecution(record.fallback as Record<string, unknown>);
-    const presets: Partial<Record<WorkerPresetName, WorkerExecution>> = {};
+    const fallback = sanitizeFallback(record.fallback);
+    const presets: Partial<Record<WorkerPresetName, WorkerPresetExecution>> = {};
     if (record.presets !== null && typeof record.presets === "object") {
       for (const [name, value] of Object.entries(record.presets as Record<string, unknown>)) {
         // A preset is a partial override, so it only loses the ids the catalog
         // no longer lists, and is dropped when nothing usable is left.
         if (!isOneOf(WORKER_PRESETS, name) || value === null || typeof value !== "object") continue;
-        const sanitized = sanitizeExecution(value as Record<string, unknown>);
+        const presetRecord = value as Record<string, unknown>;
+        const presetExec = sanitizeExecution(presetRecord);
+        const presetFallback = sanitizeFallback(presetRecord.fallback, true);
+        const sanitized: WorkerPresetExecution = {
+          ...presetExec,
+          ...(presetFallback === undefined ? {} : { fallback: presetFallback }),
+        };
         if (Object.keys(sanitized).length > 0) presets[name] = sanitized;
       }
     }
     return {
       ...execution,
-      // A model-only saved fallback may acquire its provider at discovery.
-      // Only discard incomplete targets once the catalog is authoritative.
-      ...(fallback === undefined || Object.keys(fallback).length === 0 ||
-        catalogReady && (fallback.providerId === undefined || fallback.model === undefined)
-        ? {}
-        : { fallback }),
+      ...(fallback === undefined ? {} : { fallback }),
       ...(Object.keys(presets).length === 0 ? {} : { presets }),
     };
   }
 
   /** One level of the stored configuration, validated against the catalog. */
   function sanitizeExecution(record: Record<string, unknown>): WorkerExecution {
-    const providerId = workerChoice(
-      typeof record.providerId === "string" ? record.providerId : undefined,
-      catalog.providers,
-      "worker provider",
-    );
+    const rawProviderId =
+      typeof record.providerId === "string" && record.providerId !== ""
+        ? record.providerId
+        : undefined;
+    const rawModel =
+      typeof record.model === "string" && record.model !== "" ? record.model : undefined;
+    if (
+      catalogReady &&
+      rawProviderId !== undefined &&
+      rawModel !== undefined &&
+      !isProviderAvailable(rawProviderId)
+    ) {
+      bb.log.warn(
+        `worker provider "${rawProviderId}" ${providerUnavailableDetail(rawProviderId)}; keeping stored pair "${rawProviderId}/${rawModel}" without switching providers`,
+      );
+      return {
+        providerId: rawProviderId,
+        model: rawModel,
+        ...(isOneOf(REASONING_LEVELS, record.reasoningLevel)
+          ? { reasoningLevel: record.reasoningLevel }
+          : {}),
+        ...(isOneOf(SERVICE_TIERS, record.serviceTier) ? { serviceTier: record.serviceTier } : {}),
+        ...(isOneOf(PERMISSION_MODES, record.permissionMode)
+          ? { permissionMode: record.permissionMode }
+          : {}),
+      };
+    }
+    const providerId = workerChoice(rawProviderId, catalog.providers, "worker provider");
     const model = workerChoice(
-      typeof record.model === "string" ? record.model : undefined,
+      rawModel,
       catalog.models.map((option) => option.id),
       "worker model",
     );
@@ -877,6 +1106,11 @@ export default async function plugin(bb: BbPluginApi) {
       catalogReady &&
       !catalog.providers.includes(exec.providerId)
     ) {
+      if (unavailableProviders.has(exec.providerId)) {
+        throw new Error(
+          `Worker provider "${exec.providerId}" is currently unavailable. Available providers on this machine: ${catalog.providers.join(", ")}. Omit provider to inherit the project default.`,
+        );
+      }
       throw new Error(
         `Unknown worker provider "${exec.providerId}". Providers this machine offers: ${catalog.providers.join(", ")}. Omit provider to inherit the project default.`,
       );
@@ -914,6 +1148,57 @@ export default async function plugin(bb: BbPluginApi) {
     return enabled;
   }
 
+  /** Append a deduplicated warning for callers that surface non-blocking validation notes. */
+  function pushWarning(warnings: string[] | undefined, message: string): void {
+    if (warnings !== undefined && !warnings.includes(message)) {
+      warnings.push(message);
+    }
+  }
+
+  /** Log and surface a non-blocking warning when an unchanged stored pair is kept while its provider is unavailable. */
+  function warnKeptUnavailablePair(
+    exec: { providerId: string; model: string },
+    context: string,
+    warnings?: string[],
+  ): void {
+    const warning = `Provider "${exec.providerId}" ${providerUnavailableDetail(exec.providerId)}; keeping stored ${context} "${exec.providerId}/${exec.model}" without catalog verification.`;
+    bb.log.warn(warning);
+    pushWarning(warnings, warning);
+  }
+
+  /**
+   * Refuse a merged fallback whose model does not belong to its provider once
+   * the catalog is known. If the catalog could not be loaded, allow with a
+   * warning so transient discovery failures do not block writes (skipping the
+   * warning when the fallback pair is unchanged from the stored record).
+   */
+  function assertFallbackProviderModelMatch(
+    exec: WorkerExecution,
+    context: string,
+    warnings?: string[],
+    unchanged = false,
+  ): void {
+    if (exec.providerId === undefined || exec.model === undefined) return;
+    if (!catalogReady) {
+      if (unchanged) return;
+      const warning = `Could not read provider catalog to verify ${context} "${exec.providerId}/${exec.model}"; allowing save without verifying model ownership.`;
+      bb.log.warn(warning);
+      pushWarning(warnings, warning);
+      return;
+    }
+    if (providerOffersModel(exec.providerId, exec.model)) {
+      return;
+    }
+    const owners = providersForModel(exec.model);
+    const ownerNote =
+      owners.length === 0
+        ? ""
+        : ` (it belongs to ${owners.map((id) => `"${id}"`).join(", ")})`;
+    throw new Error(
+      `Model "${exec.model}" does not belong to provider "${exec.providerId}" (${context})${ownerNote}.`,
+    );
+  }
+
   /**
    * Read the permission modes a provider supports from the discovered catalog,
    * falling back to an on-demand SDK read when missing. If capabilities cannot
@@ -922,25 +1207,34 @@ export default async function plugin(bb: BbPluginApi) {
    */
   async function resolveSupportedPermissionModes(
     providerId: string,
+    warnings?: string[],
   ): Promise<readonly PermissionMode[] | null> {
     const cached = providerPermissionModes[providerId];
     if (cached !== undefined) return cached;
     try {
       const system = await bb.sdk.providers.models();
-      if (!system.modelLoadError) {
-        const discovered = extractProviderPermissionModes(system.providers);
-        Object.assign(providerPermissionModes, discovered);
-        if (providerPermissionModes[providerId] !== undefined) {
-          return providerPermissionModes[providerId]!;
-        }
+      if (system.modelLoadError) {
+        const warning = `Could not read supported permission modes for provider "${providerId}" (${system.modelLoadError.code}); allowing permissionMode without capability verification.`;
+        bb.log.warn(warning);
+        pushWarning(warnings, warning);
+        return null;
       }
-      bb.log.warn(
-        `provider "${providerId}" did not report supported permission modes; allowing permissionMode`,
-      );
+      const discovered = extractProviderPermissionModes(system.providers);
+      Object.assign(providerPermissionModes, discovered);
+      if (providerPermissionModes[providerId] !== undefined) {
+        return providerPermissionModes[providerId]!;
+      }
+      const warning = `Provider "${providerId}" did not report supported permission modes; allowing permissionMode without capability verification.`;
+      bb.log.warn(warning);
+      pushWarning(warnings, warning);
       return null;
     } catch (cause) {
       bb.log.warn(
         `could not read supported permission modes for provider "${providerId}"; allowing permissionMode: ${String(cause)}`,
+      );
+      pushWarning(
+        warnings,
+        `Could not read supported permission modes for provider "${providerId}"; allowing permissionMode without capability verification.`,
       );
       return null;
     }
@@ -954,9 +1248,10 @@ export default async function plugin(bb: BbPluginApi) {
     providerId: string | undefined,
     permissionMode: PermissionMode | undefined,
     context?: string,
+    warnings?: string[],
   ): Promise<void> {
     if (providerId === undefined || permissionMode === undefined) return;
-    const supported = await resolveSupportedPermissionModes(providerId);
+    const supported = await resolveSupportedPermissionModes(providerId, warnings);
     if (supported === null) return;
     if (!supported.includes(permissionMode)) {
       const label = context === undefined ? "" : ` (${context})`;
@@ -966,77 +1261,301 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** Global executions need a complete pair; project overrides and presets may
-   * inherit fields. Validate every configured id and permission mode once discovery is available. */
+  /**
+   * Global executions need a complete pair; project overrides and presets may
+   * inherit fields. Validate every configured id, fallback provider/model pair,
+   * and effective permission mode across the merged configuration (including
+   * inherited presets and their fallbacks).
+   */
   async function validateWorkerConfig(
     next: WorkerConfig | null,
     requirePair: boolean,
     inheritedBase?: WorkerConfig,
+    warnings?: string[],
+    previousOwn?: WorkerConfig,
   ): Promise<void> {
     if (next === null) return;
     const execution = executionOf(next);
+    const prevExecution = previousOwn === undefined ? undefined : executionOf(previousOwn);
     if (Object.keys(execution).length > 0) {
       if (requirePair && (execution.providerId === undefined || execution.model === undefined)) {
         throw new Error("A worker execution needs both a provider and a model.");
       }
-      assertInCatalog(execution);
+      if (isUnchangedUnavailablePair(execution, prevExecution)) {
+        warnKeptUnavailablePair(execution, "worker execution", warnings);
+      } else {
+        assertInCatalog(execution);
+      }
     }
-    const reconciledExec = reconcile(execution);
-    const effectiveExecProvider = reconciledExec.providerId ?? inheritedBase?.providerId;
+    const globalWorkerLayer = inheritedBase === undefined ? execution : executionOf(inheritedBase);
+    const projectWorkerLayer = inheritedBase === undefined ? undefined : execution;
+    const prevGlobalWorkerLayer =
+      inheritedBase === undefined
+        ? prevExecution
+        : executionOf(inheritedBase);
+    const prevProjectWorkerLayer = inheritedBase === undefined ? undefined : prevExecution;
+
+    /**
+     * Validate a permission mode on save. For an unchanged kept pair on an
+     * unavailable/unlisted provider whose effective permission mode is also
+     * unchanged, skip the capability check and push a warning so unrelated
+     * saves or unchanged re-saves are not blocked; newly entered or changed
+     * values keep the fail-closed rule.
+     */
+    async function assertSavePermissionMode(
+      effective: WorkerExecution,
+      previousEffective: WorkerExecution | undefined,
+      permissionMode: PermissionMode | undefined,
+      previousPermissionMode: PermissionMode | undefined,
+      context: string,
+    ): Promise<void> {
+      if (effective.providerId === undefined || permissionMode === undefined) return;
+      if (
+        isUnavailableExplicitPair(effective) &&
+        sameProviderModelPair(effective, previousEffective) &&
+        permissionMode === previousPermissionMode
+      ) {
+        const warning = `Provider "${effective.providerId}" ${providerUnavailableDetail(effective.providerId)}; skipping permissionMode capability check for unchanged ${context} "${effective.providerId}/${effective.model}".`;
+        bb.log.warn(warning);
+        pushWarning(warnings, warning);
+        return;
+      }
+      await assertSupportedPermissionMode(effective.providerId, permissionMode, context, warnings);
+    }
+
+    const effectiveWorkerExec = effectivePrimaryExecution(
+      { globalWorker: globalWorkerLayer, projectWorker: projectWorkerLayer },
+      false,
+    );
+    const prevEffectiveWorkerExec = effectivePrimaryExecution(
+      { globalWorker: prevGlobalWorkerLayer, projectWorker: prevProjectWorkerLayer },
+      false,
+    );
+    const workerPermission = effectiveWorkerExec.permissionMode;
+    const prevWorkerPermission = prevEffectiveWorkerExec.permissionMode;
     const effectiveExecPermission =
-      reconciledExec.permissionMode ??
-      (reconciledExec.providerId !== undefined || reconciledExec.model !== undefined
+      execution.permissionMode ??
+      (execution.providerId !== undefined || execution.model !== undefined
         ? inheritedBase?.permissionMode
         : undefined);
-    await assertSupportedPermissionMode(
-      effectiveExecProvider,
+    await assertSavePermissionMode(
+      effectiveWorkerExec,
+      prevEffectiveWorkerExec,
       effectiveExecPermission,
+      prevWorkerPermission,
       "worker execution",
     );
 
+    const mergedFallbackInfo =
+      inheritedBase?.fallback !== undefined || next.fallback !== undefined
+        ? mergeExecutionLayers(inheritedBase?.fallback, next.fallback)
+        : undefined;
+    const mergedWorkerFallback: WorkerExecution | undefined = mergedFallbackInfo?.exec;
+    const prevMergedFallbackInfo =
+      inheritedBase?.fallback !== undefined || previousOwn?.fallback !== undefined
+        ? mergeExecutionLayers(inheritedBase?.fallback, previousOwn?.fallback)
+        : undefined;
+    const prevMergedWorkerFallback: WorkerExecution | undefined = prevMergedFallbackInfo?.exec;
+    const prevReconciledWorkerFallback = isNonEmptyExecution(prevMergedWorkerFallback)
+      ? reconcile(
+          prevMergedWorkerFallback,
+          prevMergedFallbackInfo?.sameSourcePair === true,
+          false,
+        )
+      : undefined;
+    let reconciledWorkerFallback: WorkerExecution | undefined;
     if (next.fallback !== undefined) {
       if (requirePair && (next.fallback.providerId === undefined || next.fallback.model === undefined)) {
         throw new Error("A worker execution needs both a provider and a model.");
       }
-      assertInCatalog(next.fallback);
-      const reconciledFallback = reconcile(next.fallback);
-      const fbProvider = reconciledFallback.providerId ?? inheritedBase?.fallback?.providerId;
-      const fbPermission =
-        reconciledFallback.permissionMode ??
-        (reconciledFallback.providerId !== undefined || reconciledFallback.model !== undefined
-          ? inheritedBase?.fallback?.permissionMode
-          : undefined);
-      await assertSupportedPermissionMode(fbProvider, fbPermission, "worker fallback");
+      let warnedUnavailableWorkerFallback = false;
+      if (isUnchangedUnavailablePair(next.fallback, previousOwn?.fallback)) {
+        warnKeptUnavailablePair(next.fallback, "worker fallback", warnings);
+        warnedUnavailableWorkerFallback = true;
+      } else {
+        assertInCatalog(next.fallback);
+      }
+      if (mergedWorkerFallback !== undefined) {
+        if (
+          mergedFallbackInfo?.sameSourcePair === true &&
+          isUnchangedUnavailablePair(mergedWorkerFallback, prevMergedWorkerFallback)
+        ) {
+          if (!warnedUnavailableWorkerFallback) {
+            warnKeptUnavailablePair(mergedWorkerFallback, "worker fallback", warnings);
+          }
+        } else {
+          assertFallbackProviderModelMatch(
+            mergedWorkerFallback,
+            "worker fallback",
+            warnings,
+            sameProviderModelPair(mergedWorkerFallback, prevMergedWorkerFallback),
+          );
+        }
+      }
+    }
+    if (isNonEmptyExecution(mergedWorkerFallback)) {
+      reconciledWorkerFallback = reconcile(
+        mergedWorkerFallback,
+        mergedFallbackInfo?.sameSourcePair === true,
+        false,
+      );
+      if (next.fallback !== undefined || execution.permissionMode !== undefined) {
+        const fallbackPermission = reconciledWorkerFallback.permissionMode ?? workerPermission;
+        const prevFallbackPermission =
+          prevReconciledWorkerFallback?.permissionMode ?? prevWorkerPermission;
+        await assertSavePermissionMode(
+          reconciledWorkerFallback,
+          prevReconciledWorkerFallback,
+          fallbackPermission,
+          prevFallbackPermission,
+          "worker fallback",
+        );
+      }
     }
 
-    // A preset is partial by design, so only the ids it does name must exist.
-    for (const [presetName, preset] of Object.entries(next.presets ?? {})) {
-      assertInCatalog(preset);
-      const reconciledPreset = reconcile(preset);
-      const presetProvider = reconciledPreset.providerId ?? effectiveExecProvider;
-      const presetPermission = reconciledPreset.permissionMode ?? effectiveExecPermission;
-      await assertSupportedPermissionMode(presetProvider, presetPermission, `preset "${presetName}"`);
+    // Validate every effective preset after the merge (both own and inherited),
+    // using the exact same layer merge as delegation so save-time checks and
+    // runtime execution cannot drift.
+    const effectivePresets = { ...(inheritedBase?.presets ?? {}), ...(next.presets ?? {}) };
+    const prevEffectivePresets = { ...(inheritedBase?.presets ?? {}), ...(previousOwn?.presets ?? {}) };
+    for (const [presetName, preset] of Object.entries(effectivePresets)) {
+      const isOwnPreset = next.presets !== undefined && presetName in next.presets;
+      const prevOwnPreset = isOwnPreset
+        ? previousOwn?.presets?.[presetName as WorkerPresetName]
+        : undefined;
+      const prevOwnPresetExec = prevOwnPreset === undefined ? undefined : executionOf(prevOwnPreset);
+      const prevEffectivePreset = prevEffectivePresets[presetName as WorkerPresetName];
+      const prevEffectivePresetExec =
+        prevEffectivePreset === undefined
+          ? undefined
+          : effectivePrimaryExecution(
+              {
+                globalWorker: prevGlobalWorkerLayer,
+                projectWorker: prevProjectWorkerLayer,
+                presetExec: executionOf(prevEffectivePreset),
+              },
+              false,
+            );
+      const presetExec = executionOf(preset);
+      if (isOwnPreset) {
+        if (isUnchangedUnavailablePair(presetExec, prevOwnPresetExec)) {
+          warnKeptUnavailablePair(presetExec, `preset "${presetName}"`, warnings);
+        } else {
+          assertInCatalog(presetExec);
+        }
+      }
+      const effectivePresetExec = effectivePrimaryExecution(
+        {
+          globalWorker: globalWorkerLayer,
+          projectWorker: projectWorkerLayer,
+          presetExec,
+        },
+        false,
+      );
+      await assertSavePermissionMode(
+        effectivePresetExec,
+        prevEffectivePresetExec,
+        effectivePresetExec.permissionMode,
+        prevEffectivePresetExec?.permissionMode,
+        `preset "${presetName}"`,
+      );
+
+      if (isNonEmptyExecution(preset.fallback)) {
+        if (isOwnPreset) {
+          if (preset.fallback.providerId === undefined || preset.fallback.model === undefined) {
+            throw new Error(
+              `Preset "${presetName}" fallback needs both a provider and a model.`,
+            );
+          }
+          if (isUnchangedUnavailablePair(preset.fallback, prevOwnPreset?.fallback)) {
+            warnKeptUnavailablePair(
+              preset.fallback,
+              `preset "${presetName}" fallback`,
+              warnings,
+            );
+          } else {
+            assertInCatalog(preset.fallback);
+            assertFallbackProviderModelMatch(
+              preset.fallback,
+              `preset "${presetName}" fallback`,
+              warnings,
+              sameProviderModelPair(preset.fallback, prevOwnPreset?.fallback),
+            );
+          }
+        }
+        const mergedPresetFallback = mergeExecutionLayers(effectivePresetExec, preset.fallback);
+        const reconciledPresetFallback = reconcile(
+          mergedPresetFallback.exec,
+          mergedPresetFallback.sameSourcePair,
+          false,
+        );
+        const prevMergedPresetFallback =
+          prevEffectivePreset !== undefined && isNonEmptyExecution(prevEffectivePreset.fallback)
+            ? mergeExecutionLayers(prevEffectivePresetExec, prevEffectivePreset.fallback)
+            : undefined;
+        const prevReconciledPresetFallback =
+          prevMergedPresetFallback === undefined
+            ? undefined
+            : reconcile(
+                prevMergedPresetFallback.exec,
+                prevMergedPresetFallback.sameSourcePair,
+                false,
+              );
+        await assertSavePermissionMode(
+          reconciledPresetFallback,
+          prevReconciledPresetFallback,
+          reconciledPresetFallback.permissionMode,
+          prevReconciledPresetFallback?.permissionMode,
+          `preset "${presetName}" fallback`,
+        );
+      } else if (reconciledWorkerFallback !== undefined) {
+        // A preset without its own fallback retries on the worker-level fallback
+        // inheriting this preset's permission unless the worker fallback sets one.
+        const mergedWorkerRetry = mergeExecutionLayers(
+          effectivePresetExec,
+          reconciledWorkerFallback,
+        );
+        const reconciledWorkerRetry = reconcile(
+          mergedWorkerRetry.exec,
+          mergedWorkerRetry.sameSourcePair,
+          false,
+        );
+        const prevMergedWorkerRetry =
+          prevEffectivePresetExec !== undefined && prevReconciledWorkerFallback !== undefined
+            ? mergeExecutionLayers(prevEffectivePresetExec, prevReconciledWorkerFallback)
+            : undefined;
+        const prevReconciledWorkerRetry =
+          prevMergedWorkerRetry === undefined
+            ? undefined
+            : reconcile(
+                prevMergedWorkerRetry.exec,
+                prevMergedWorkerRetry.sameSourcePair,
+                false,
+              );
+        await assertSavePermissionMode(
+          reconciledWorkerRetry,
+          prevReconciledWorkerRetry,
+          reconciledWorkerRetry.permissionMode,
+          prevReconciledWorkerRetry?.permissionMode,
+          "worker fallback",
+        );
+      }
     }
   }
 
-  async function setWorkerConfig(next: WorkerConfig | null): Promise<WorkerConfig> {
-    await validateWorkerConfig(next, true);
+  async function setWorkerConfig(
+    next: WorkerConfig | null,
+    warnings?: string[],
+  ): Promise<WorkerConfig> {
+    await validateWorkerConfig(next, true, undefined, warnings, live.worker);
+    const reconciledPresets = next === null ? undefined : reconcilePresets(next.presets);
     const stored: WorkerConfig =
       next === null
         ? {}
         : {
-            ...reconcile(executionOf(next)),
-            ...(next.fallback === undefined ? {} : { fallback: reconcile(next.fallback) }),
-            ...(next.presets === undefined
-              ? {}
-              : {
-                  presets: Object.fromEntries(
-                    Object.entries(next.presets).map(([name, preset]) => [
-                      name,
-                      reconcile(preset),
-                    ]),
-                  ),
-                }),
+            ...reconcile(executionOf(next), true),
+            ...(next.fallback === undefined ? {} : { fallback: reconcile(next.fallback, true) }),
+            ...(reconciledPresets === undefined ? {} : { presets: reconciledPresets }),
           };
     await bb.storage.kv.set(WORKER_KEY, stored);
     // Discovery may have finished while this provisional write was in flight.
@@ -1102,17 +1621,30 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * The worker configuration a project's delegations use. Merged per field, and per
-   * kind for presets, so a project can change one thing without restating the rest.
+   * The worker configuration a project's delegations use. Merged per field for
+   * top-level execution and worker fallback, and replaced whole per kind for
+   * presets: a project preset replaces the global preset of the same kind,
+   * fallback included (there is no field-wise fallback inheritance between a
+   * project preset and a global preset).
    */
   function workerFor(projectId: string | null | undefined): WorkerConfig {
     const override = projectId === null || projectId === undefined ? undefined : projectWorker[projectId];
     if (override === undefined) return live.worker;
-    const fallback = { ...live.worker.fallback, ...override.fallback };
+    const effectiveExec = effectivePrimaryExecution(
+      { globalWorker: executionOf(live.worker), projectWorker: executionOf(override) },
+      false,
+    );
+    const mergedFallback =
+      live.worker.fallback !== undefined || override.fallback !== undefined
+        ? mergeExecutionLayers(live.worker.fallback, override.fallback)
+        : undefined;
+    const effectiveFallback =
+      mergedFallback !== undefined && Object.keys(mergedFallback.exec).length > 0
+        ? reconcile(mergedFallback.exec, mergedFallback.sameSourcePair, false)
+        : undefined;
     return {
-      ...live.worker,
-      ...override,
-      ...(Object.keys(fallback).length === 0 ? {} : { fallback }),
+      ...effectiveExec,
+      ...(effectiveFallback === undefined ? {} : { fallback: effectiveFallback }),
       presets: { ...(live.worker.presets ?? {}), ...(override.presets ?? {}) },
     };
   }
@@ -1133,21 +1665,23 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Store one project's worker configuration. Null hands it back to the global value. */
-  async function writeProjectWorker(projectId: string, next: WorkerConfig | null): Promise<WorkerConfig> {
-    await validateWorkerConfig(next, false, live.worker);
+  async function writeProjectWorker(
+    projectId: string,
+    next: WorkerConfig | null,
+    warnings?: string[],
+  ): Promise<WorkerConfig> {
+    await validateWorkerConfig(next, false, live.worker, warnings, projectWorker[projectId]);
     if (next === null || Object.keys(next).length === 0) delete projectWorker[projectId];
-    else
-      projectWorker[projectId] = {
-        ...reconcile(executionOf(next)),
-        ...(next.fallback === undefined ? {} : { fallback: reconcile(next.fallback) }),
-        ...(next.presets === undefined
-          ? {}
-          : {
-              presets: Object.fromEntries(
-                Object.entries(next.presets).map(([name, preset]) => [name, reconcile(preset)]),
-              ),
-            }),
+    else {
+      const reconciledPresets = reconcilePresets(next.presets);
+      const stored: WorkerConfig = {
+        ...reconcile(executionOf(next), true),
+        ...(next.fallback === undefined ? {} : { fallback: reconcile(next.fallback, true) }),
+        ...(reconciledPresets === undefined ? {} : { presets: reconciledPresets }),
       };
+      if (Object.keys(stored).length === 0) delete projectWorker[projectId];
+      else projectWorker[projectId] = stored;
+    }
     await bb.storage.kv.set(PROJECT_WORKER_KEY, projectWorker);
     bb.realtime.publish(STATE_CHANGED, { at: Date.now() });
     return workerFor(projectId);
@@ -2284,7 +2818,7 @@ export default async function plugin(bb: BbPluginApi) {
           `No \`${preset}\` worker preset is stored.${available.length === 0 ? " This plugin has no presets configured." : ` Stored presets: ${available.join(", ")}.`}`,
         );
       }
-      presetExec = stored;
+      presetExec = executionOf(stored);
     }
 
     // Per-delegation arguments win over a preset, which wins over the worker
@@ -2297,23 +2831,50 @@ export default async function plugin(bb: BbPluginApi) {
       ...(pinnedProvider === undefined ? {} : { providerId: pinnedProvider }),
       ...(model === undefined ? {} : { model }),
     });
-    const workerExec = reconcile({
-      ...executionOf(workerConfig),
-      ...presetExec,
+    const callExec: WorkerExecution = {
       ...(pinnedProvider === undefined ? {} : { providerId: pinnedProvider }),
       ...(model === undefined ? {} : { model }),
       ...(reasoning === undefined ? {} : { reasoningLevel: reasoning }),
       ...(permissionMode === undefined ? {} : { permissionMode }),
+    };
+    const callOverridesProviderOrModel = pinnedProvider !== undefined || model !== undefined;
+    const projectOverride =
+      projectId === null || projectId === undefined ? undefined : projectWorker[projectId];
+    const workerExec = effectivePrimaryExecution({
+      globalWorker: executionOf(live.worker),
+      projectWorker: projectOverride === undefined ? undefined : executionOf(projectOverride),
+      presetExec,
+      callExec,
     });
     if (pinnedProvider !== undefined && workerExec.providerId !== pinnedProvider) {
       throw new Error("The worker model does not belong to the pinned provider; supply a compatible model.");
     }
-    assertInCatalog(workerExec);
-    await assertSupportedPermissionMode(
-      workerExec.providerId ?? parent.providerId,
-      workerExec.permissionMode,
-      preset === undefined ? undefined : `preset "${preset}"`,
-    );
+    if (callOverridesProviderOrModel) {
+      assertInCatalog(workerExec);
+      if (
+        catalogReady &&
+        workerExec.providerId !== undefined &&
+        workerExec.model !== undefined &&
+        !providerOffersModel(workerExec.providerId, workerExec.model)
+      ) {
+        throw new Error(
+          pinnedProvider !== undefined
+            ? "The worker model does not belong to the pinned provider; supply a compatible model."
+            : `Model "${workerExec.model}" does not belong to provider "${workerExec.providerId}".`,
+        );
+      }
+    }
+    if (
+      workerExec.providerId === undefined ||
+      !catalogReady ||
+      isProviderAvailable(workerExec.providerId)
+    ) {
+      await assertSupportedPermissionMode(
+        workerExec.providerId ?? parent.providerId,
+        workerExec.permissionMode,
+        preset === undefined ? undefined : `preset "${preset}"`,
+      );
+    }
 
     /**
      * Spawn one worker on `exec`, in `environment`, and record it against this
@@ -2458,6 +3019,9 @@ export default async function plugin(bb: BbPluginApi) {
       return `Worker ${workerId} finished with status "${settled.status ?? "unknown"}".\n\n${body}\n\nReview it. If it is wrong or incomplete, send a follow-up to a worker. Do not fix it yourself.`;
     }
 
+    const hasPresetFallback =
+      preset !== undefined && isNonEmptyExecution(workerConfig.presets?.[preset]?.fallback);
+
     /**
      * Re-delegate the same brief on the fallback, which inherits every field
      * it does not name from the execution the first attempt used.
@@ -2467,31 +3031,65 @@ export default async function plugin(bb: BbPluginApi) {
       reason: string,
       supersededWorkerId?: string,
     ): Promise<string> {
-      const retryExec = reconcile({ ...workerExec, ...fallback });
-      await assertSupportedPermissionMode(
-        retryExec.providerId ?? parent.providerId,
-        retryExec.permissionMode,
-        "fallback",
-      );
+      const mergedRetry = mergeExecutionLayers(workerExec, fallback);
+      const retryExec = reconcile(mergedRetry.exec, mergedRetry.sameSourcePair);
+      const fallbackLabel = hasPresetFallback ? `preset "${preset}" fallback` : "worker fallback";
+
+      function retryRefusal(cause: unknown, launchedRetryId?: string): Error {
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        const contextNote =
+          launchedRetryId !== undefined
+            ? ` Retry worker ${launchedRetryId} is already running, but failed worker ${supersededWorkerId} could not be marked superseded and still needs a verdict.`
+            : supersededWorkerId !== undefined
+              ? ` Failed worker ${supersededWorkerId} was not superseded and still needs a verdict.`
+              : ` Primary start failure: ${reason}`;
+        const message = detail.includes(contextNote.trim()) ? detail : `${detail}${contextNote}`;
+        if (cause instanceof WorkerBudgetError) return new WorkerBudgetError(message);
+        if (cause instanceof StateWriteError) return new StateWriteError(message);
+        return new Error(message);
+      }
+
       const target = retryExec.model ?? "the project default";
-      bb.log.warn(`${reason} Retrying on ${target}.`);
-      const retry = await spawnWorker(
-        retryExec,
-        `${workerTitle} (fallback)`,
-        environmentFor(workerEnvironmentId),
-        { pluginInitiated: true },
-      );
-      const retryId = retry.id;
-      const retryEnvId = retry.environmentId ?? workerEnvironmentId;
-      if (supersededWorkerId !== undefined) {
-        await mutateState(orchestratorId, (current) => ({
-          ...current,
-          delegations: current.delegations.map((delegation) =>
-            delegation.threadId === supersededWorkerId
-              ? { ...delegation, supersededBy: retryId }
-              : delegation,
-          ),
-        }));
+      let retryId: string;
+      let launchedRetryId: string | undefined;
+      let retryEnvId: string | null;
+      try {
+        if (
+          retryExec.providerId !== undefined &&
+          catalogReady &&
+          !isProviderAvailable(retryExec.providerId)
+        ) {
+          throw new Error(
+            `Cannot retry on ${fallbackLabel}: provider "${retryExec.providerId}" ${providerUnavailableDetail(retryExec.providerId)}. Available providers on this machine: ${catalog.providers.join(", ")}.`,
+          );
+        }
+        await assertSupportedPermissionMode(
+          retryExec.providerId ?? parent.providerId,
+          retryExec.permissionMode,
+          fallbackLabel,
+        );
+        bb.log.warn(`${reason} Retrying on ${target}.`);
+        const retry = await spawnWorker(
+          retryExec,
+          `${workerTitle} (fallback)`,
+          environmentFor(workerEnvironmentId),
+          { pluginInitiated: true },
+        );
+        retryId = retry.id;
+        launchedRetryId = retry.id;
+        retryEnvId = retry.environmentId ?? workerEnvironmentId;
+        if (supersededWorkerId !== undefined) {
+          await mutateState(orchestratorId, (current) => ({
+            ...current,
+            delegations: current.delegations.map((delegation) =>
+              delegation.threadId === supersededWorkerId
+                ? { ...delegation, supersededBy: retryId }
+                : delegation,
+            ),
+          }));
+        }
+      } catch (cause) {
+        throw retryRefusal(cause, launchedRetryId);
       }
       const settled = await settle(retryId, timeoutMs);
       return `${reason} Re-delegated the same brief on \`${target}\` as worker ${retryId}.\n\n${await finish(retryId, `${workerTitle} (fallback)`, settled, retryExec, retryEnvId)}`;
@@ -2515,7 +3113,7 @@ export default async function plugin(bb: BbPluginApi) {
         workerTitle: workerLabel,
         workerOutput,
       });
-      const verifierExec = reconcile({ ...verifierBaseExec });
+      const verifierExec = reconcile({ ...verifierBaseExec }, true);
       let verifierId: string;
       try {
         verifierId = (
@@ -2582,7 +3180,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     const timeoutMs = Math.min(Math.max(timeoutSeconds ?? 900, 10), 3600) * 1000;
-    const fallback = workerConfig.fallback;
+    const fallback = fallbackFor(workerConfig, preset);
     let workerId: string;
     /** The checkout the unit's workers run in, reused by its check unit and retry. */
     let workerEnvironmentId: string | null = null;
@@ -3469,13 +4067,13 @@ export default async function plugin(bb: BbPluginApi) {
   /** Strip empty nested containers so clearing the last preset or fallback drops the override cleanly. */
   function normalizeProjectWorkerConfig(config: WorkerConfig | null): WorkerConfig | null {
     if (config === null) return null;
-    const { fallback, presets, ...execution } = config;
-    const nextFallback =
-      fallback !== undefined && Object.keys(fallback).length > 0 ? fallback : undefined;
-    const nextPresets =
-      presets !== undefined && Object.keys(presets).length > 0 ? presets : undefined;
+    const cleanedExecution = executionFields(config);
+    const nextFallback = isNonEmptyExecution(config.fallback)
+      ? executionFields(config.fallback)
+      : undefined;
+    const nextPresets = cleanPresets(config.presets);
     const normalized: WorkerConfig = {
-      ...execution,
+      ...cleanedExecution,
       ...(nextFallback === undefined ? {} : { fallback: nextFallback }),
       ...(nextPresets === undefined ? {} : { presets: nextPresets }),
     };
@@ -3505,8 +4103,12 @@ export default async function plugin(bb: BbPluginApi) {
     get_worker_execution: async () => live.worker,
     get_project_worker: async ({ projectId }) => projectWorkerView(projectId),
     set_project_worker: async ({ projectId, config }) => {
-      await writeProjectWorker(projectId, normalizeProjectWorkerConfig(config));
-      return projectWorkerView(projectId);
+      const warnings: string[] = [];
+      await writeProjectWorker(projectId, normalizeProjectWorkerConfig(config), warnings);
+      return {
+        ...projectWorkerView(projectId),
+        ...(warnings.length === 0 ? {} : { warnings }),
+      };
     },
     get_project_rules: async ({ projectId }) => ({
       text: await contractText(null, projectId),
@@ -3544,12 +4146,18 @@ export default async function plugin(bb: BbPluginApi) {
     // them (or clears the execution with null) keeps them. An explicit `presets`
     // key, `{}` included, is the only way to change them over this RPC.
     set_worker_execution: async (next) => {
+      const warnings: string[] = [];
       const presets = next === null ? live.worker.presets : (next.presets ?? live.worker.presets);
-      return setWorkerConfig(
+      const stored = await setWorkerConfig(
         next === null
           ? presets === undefined ? null : { presets }
           : presets === undefined ? next : { ...next, presets },
+        warnings,
       );
+      return {
+        ...stored,
+        ...(warnings.length === 0 ? {} : { warnings }),
+      };
     },
     clear_violations: async ({ threadId }) => {
       const state = await clearViolations(threadId);
@@ -3634,31 +4242,118 @@ export default async function plugin(bb: BbPluginApi) {
     json: boolean | undefined,
     value: unknown,
     text: string,
-  ): { exitCode: number; stdout: string } {
-    return { exitCode: 0, stdout: json === true ? JSON.stringify(value, null, 2) : text };
+    stderr?: string,
+  ): { exitCode: number; stdout: string; stderr?: string } {
+    return {
+      exitCode: 0,
+      stdout: json === true ? JSON.stringify(value, null, 2) : text,
+      ...(stderr === undefined || stderr === "" ? {} : { stderr }),
+    };
+  }
+
+  function formatWarningStderr(warnings: readonly string[]): string | undefined {
+    return warnings.length === 0
+      ? undefined
+      : warnings.map((warning) => `Warning: ${warning}`).join("\n");
   }
 
   /** The stored presets, one line each. */
-  function describePresets(presets: WorkerConfig["presets"]): string {
+  function describePresets(presets: WorkerConfig["presets"], indent = "  "): string {
     const entries = Object.entries(presets ?? {});
     return entries.length === 0
       ? ""
       : entries
-          .map(([name, execution]) => `\n  preset ${name}: ${describeWorkerExecution(execution)}`)
+          .map(([name, preset]) => {
+            const exec = executionOf(preset);
+            const fallback = isNonEmptyExecution(preset.fallback) ? preset.fallback : undefined;
+            const summary =
+              fallback === undefined
+                ? describeWorkerExecution(exec)
+                : isNonEmptyExecution(exec)
+                  ? `${describeWorkerExecution(exec)}, fallback ${describeWorkerExecution(fallback)}`
+                  : `fallback ${describeWorkerExecution(fallback)}`;
+            return `\n${indent}preset ${name}: ${summary}`;
+          })
           .join("");
   }
 
+  /**
+   * Apply `--clear-fallback` or `--fallback-*` CLI flags to a stored fallback.
+   * Refuses incomplete patches (including a lone `--fallback-permission` when
+   * no fallback is stored yet) with `invalid_fallback`.
+   */
+  function patchCliFallback(
+    existing: WorkerExecution | undefined,
+    patch: WorkerExecution,
+    hasPatch: boolean,
+    clear: boolean,
+    presetName?: WorkerPresetName,
+  ): WorkerExecution | undefined {
+    if (clear) return undefined;
+    if (!hasPatch) return isNonEmptyExecution(existing) ? existing : undefined;
+    const merged: WorkerExecution = { ...existing, ...patch };
+    if (merged.providerId === undefined || merged.model === undefined) {
+      const target =
+        presetName === undefined ? "Worker fallback" : `Preset "${presetName}" fallback`;
+      throw new PluginCliError(
+        `${target} requires both --fallback-provider and --fallback-model.`,
+        { code: "invalid_fallback" },
+      );
+    }
+    return merged;
+  }
+
   /** The retry target, named after the execution it belongs to. */
-  function describeFallback(fallback: WorkerConfig["fallback"]): string {
+  function describeFallback(fallback: WorkerConfig["fallback"], indent = ""): string {
     return fallback === undefined
       ? ""
-      : `\nA failed worker is retried on: ${describeWorkerExecution(fallback)}`;
+      : `\n${indent}A failed worker is retried on: ${describeWorkerExecution(fallback)}`;
+  }
+
+  /** Inline CLI marker for a kept stored provider that is currently unavailable or unlisted. */
+  function unavailableProviderMarker(providerId: string | undefined): string {
+    if (providerId === undefined || !catalogReady || isProviderAvailable(providerId)) return "";
+    return unavailableProviders.has(providerId)
+      ? " (provider unavailable)"
+      : " (provider not in catalog)";
+  }
+
+  /**
+   * Collect read-time warnings for any kept unavailable/unlisted explicit pairs
+   * in `config`, optionally merged after `existingWarnings` while avoiding
+   * duplicates for slots already reported as kept on the current write.
+   */
+  function unavailablePairWarnings(
+    config: WorkerConfig,
+    existingWarnings: readonly string[] = [],
+  ): string[] {
+    if (!catalogReady) return [...existingWarnings];
+    const notes = [...existingWarnings];
+    const check = (exec: WorkerExecution | undefined, context: string) => {
+      if (!isUnavailableExplicitPair(exec)) return;
+      const keptPhrase = `keeping stored ${context} "${exec.providerId}/${exec.model}"`;
+      if (notes.some((existing) => existing.includes(keptPhrase))) return;
+      pushWarning(
+        notes,
+        `Provider "${exec.providerId}" ${providerUnavailableDetail(exec.providerId)} (${context}: "${exec.providerId}/${exec.model}").`,
+      );
+    };
+    check(executionOf(config), "worker execution");
+    check(config.fallback, "worker fallback");
+    for (const [name, preset] of Object.entries(config.presets ?? {})) {
+      if (preset === undefined) continue;
+      check(executionOf(preset), `preset "${name}"`);
+      check(preset.fallback, `preset "${name}" fallback`);
+    }
+    return notes;
   }
 
   /** One line naming what a delegation's worker will run on. */
   function describeWorkerExecution(exec: OrchestratorStateDto["workerExecution"]): string {
     const parts = [
-      exec.providerId === undefined ? null : `provider ${exec.providerId}`,
+      exec.providerId === undefined
+        ? null
+        : `provider ${exec.providerId}${unavailableProviderMarker(exec.providerId)}`,
       exec.model === undefined ? null : `model ${exec.model}`,
       exec.reasoningLevel === undefined ? null : `reasoning ${exec.reasoningLevel}`,
       exec.serviceTier === undefined ? null : `tier ${exec.serviceTier}`,
@@ -3671,7 +4366,11 @@ export default async function plugin(bb: BbPluginApi) {
     threadId: string,
     state: OrchestratorStateDto,
     scope: { projectId: string; overridden: readonly string[] } | null = null,
+    workerConfig: WorkerConfig = {},
   ): string {
+    const effectiveExec = executionOf(workerConfig);
+    const workerExecForDisplay =
+      Object.keys(effectiveExec).length > 0 ? effectiveExec : state.workerExecution;
     const lines = [
       `thread ${threadId}`,
       `  scope:             ${scope === null ? "global" : `project ${scope.projectId}${scope.overridden.length === 0 ? " (inherits everything)" : ` (overrides: ${scope.overridden.join(", ")})`}`}`,
@@ -3682,7 +4381,7 @@ export default async function plugin(bb: BbPluginApi) {
       `  violations:        ${state.violations.length}`,
       `  nudges sent:       ${state.violationNudges} of ${state.maxNudges} for direct work, ${state.reviewNudges} of ${state.maxNudges} for unjudged workers`,
       `  delegations:       ${state.delegations.length}`,
-      `  workers run as:    ${describeWorkerExecution(state.workerExecution)}`,
+      `  workers run as:    ${describeWorkerExecution(workerExecForDisplay)}${describeFallback(workerConfig.fallback, "    ")}${describePresets(workerConfig.presets, "    ")}`,
       `  reviews:           ${state.reviewed} judged, ${state.unreviewed} waiting`,
       `  fan-out cap:       ${
         state.maxParallelWorkers === 0 ? "none" : `${state.maxParallelWorkers} in flight`
@@ -3710,10 +4409,17 @@ export default async function plugin(bb: BbPluginApi) {
           async run(input, ctx) {
             const threadId = resolveThreadId(input.options.thread, ctx);
             const projectId = await projectOfThread(threadId);
+            const effectiveWorker = workerFor(projectId);
             const state = toDto(threadId, await getState(threadId), settingsFor(projectId));
             const scope =
               projectId === null ? null : { projectId, overridden: Object.keys(projectSettings[projectId] ?? {}) };
-            return render(input.options.json, state, describeState(threadId, state, scope));
+            const readWarnings = unavailablePairWarnings(effectiveWorker);
+            return render(
+              input.options.json,
+              state,
+              describeState(threadId, state, scope, effectiveWorker),
+              formatWarningStderr(readWarnings),
+            );
           },
         }),
         delegate: cliCommand({
@@ -4011,6 +4717,7 @@ export default async function plugin(bb: BbPluginApi) {
               // One binding for the JSON field and the line that prints it, so the
               // two cannot describe different executions.
               const worker = describeWorkerExecution(workerDefaults());
+              const readWarnings = unavailablePairWarnings(live.worker);
               return render(
                 input.options.json,
                 {
@@ -4034,10 +4741,11 @@ export default async function plugin(bb: BbPluginApi) {
                   `  child messages:       ${values.childMessageDelivery}`,
                   `  orchestrator subagents: ${values.orchestratorSubagents}`,
                   `  worker subagents:        ${values.workerSubagents}`,
-                  `  workers run as:       ${worker}${describeFallback(live.worker.fallback)}${describePresets(live.worker.presets)}`,
+                  `  workers run as:       ${worker}${describeFallback(live.worker.fallback, "    ")}${describePresets(live.worker.presets, "    ")}`,
                   `  rules:                ${extraInstructions === "" ? "none" : `${extraInstructions.length} characters`}`,
                   `  new threads default:  ${live.defaultForNewThreads ? "on" : "off"}`,
                 ].join("\n"),
+                formatWarningStderr(readWarnings),
               );
             }
 
@@ -4060,8 +4768,13 @@ export default async function plugin(bb: BbPluginApi) {
                 : { providerId: input.options["worker-provider"] }),
               ...(input.options["worker-model"] === undefined ? {} : { model: input.options["worker-model"] }),
             };
+            const warnings: string[] = [];
             if (Object.keys(workerPatch).length > 0) {
-              await writeProjectWorker(projectId, { ...(projectWorker[projectId] ?? {}), ...workerPatch });
+              await writeProjectWorker(
+                projectId,
+                { ...(projectWorker[projectId] ?? {}), ...workerPatch },
+                warnings,
+              );
             }
             if (input.options["clear-worker"] === true) {
               const keptPresets = projectWorker[projectId]?.presets;
@@ -4070,17 +4783,20 @@ export default async function plugin(bb: BbPluginApi) {
                 keptPresets === undefined || Object.keys(keptPresets).length === 0
                   ? null
                   : { presets: keptPresets },
+                warnings,
               );
             }
             if (input.options.rules !== undefined) await writeProjectRules(projectId, input.options.rules);
             if (input.options["clear-rules"] === true) await writeProjectRules(projectId, "");
 
             const values = settingsFor(projectId);
+            const effectiveWorker = workerFor(projectId);
+            const effectiveWarnings = unavailablePairWarnings(effectiveWorker, warnings);
             const view = {
               projectId,
               overridden: Object.keys(projectSettings[projectId] ?? {}),
               values,
-              worker: describeWorkerExecution(workerFor(projectId)),
+              worker: describeWorkerExecution(effectiveWorker),
               rules: projectRules[projectId] ?? null,
               contract: await contractText(null, projectId),
             };
@@ -4101,9 +4817,10 @@ export default async function plugin(bb: BbPluginApi) {
                 `  child messages:      ${values.childMessageDelivery}${view.overridden.includes("childMessageDelivery") ? " (project)" : " (global)"}`,
                 `  orchestrator subagents: ${values.orchestratorSubagents}${view.overridden.includes("orchestratorSubagents") ? " (project)" : " (global)"}`,
                 `  worker subagents:       ${values.workerSubagents}${view.overridden.includes("workerSubagents") ? " (project)" : " (global)"}`,
-                `  workers run as:      ${view.worker}`,
+                `  workers run as:      ${view.worker}${describeFallback(effectiveWorker.fallback, "    ")}${describePresets(effectiveWorker.presets, "    ")}`,
                 `  project rules:       ${view.rules === null ? "inherits the global rules" : `${view.rules.length} characters`}`,
               ].join("\n"),
+              formatWarningStderr(effectiveWarnings),
             );
           },
         }),
@@ -4251,26 +4968,26 @@ export default async function plugin(bb: BbPluginApi) {
             },
             "fallback-provider": {
               type: "string",
-              description: "Provider to retry a failed worker on; needs --fallback-model",
+              description: "Provider to retry a failed worker on (or the named --preset); needs --fallback-model",
             },
             "fallback-model": {
               type: "string",
-              description: "Model to retry a failed worker on; needs --fallback-provider",
+              description: "Model to retry a failed worker on (or the named --preset); needs --fallback-provider",
             },
             "fallback-permission": {
               type: "enum",
               values: [...PERMISSION_MODES],
-              description: "Permission mode for a retried worker",
+              description: "Permission mode for a retried worker (or the named --preset fallback)",
             },
             "clear-fallback": {
               type: "boolean",
-              description: "Stop retrying failed workers",
+              description: "Stop retrying failed workers (or clear the fallback on the named --preset)",
             },
             preset: {
               type: "enum",
               values: [...WORKER_PRESETS],
               description:
-                "Write these execution flags to a named preset instead of to the worker execution",
+                "Apply execution or fallback flags to a named preset instead of to the worker configuration",
             },
             "clear-preset": {
               type: "enum",
@@ -4347,12 +5064,6 @@ export default async function plugin(bb: BbPluginApi) {
                 code: "conflicting_flags",
               });
             }
-            if (presetName !== undefined && (hasFallbackPatch || clearFallback)) {
-              throw new PluginCliError(
-                "--preset edits a named preset and cannot be combined with --fallback-* or --clear-fallback.",
-                { code: "conflicting_flags" },
-              );
-            }
             if (clearPreset !== undefined && (hasChosen || hasFallbackPatch || clearFallback)) {
               throw new PluginCliError(
                 "--clear-preset cannot be combined with execution or fallback flags.",
@@ -4376,10 +5087,12 @@ export default async function plugin(bb: BbPluginApi) {
               // Nothing named a value to write, so this is a read: `--preset
               // build` on its own asks for a preset with no contents, and
               // storing `{}` would leave a no-op preset a delegation could name.
+              const readWarnings = unavailablePairWarnings(live.worker);
               return render(
                 input.options.json,
                 live.worker,
                 `Workers run as: ${describeWorkerExecution(workerDefaults())}${describeFallback(live.worker.fallback)}${describePresets(live.worker.presets)}`,
+                formatWarningStderr(readWarnings),
               );
             }
             await refuseWorkerWrite(ctx, "change worker execution settings");
@@ -4393,35 +5106,55 @@ export default async function plugin(bb: BbPluginApi) {
               next = kept === undefined ? null : { presets: kept };
             } else {
               if (presetName !== undefined || clearPreset !== undefined) {
-                // A preset edit leaves the worker execution and the retry target
-                // untouched.
+                // A preset edit leaves the worker execution and the worker-level
+                // retry target untouched.
                 next = { ...live.worker };
                 const presets = { ...(next.presets ?? {}) };
-                if (presetName !== undefined && Object.keys(chosen).length > 0) {
-                  presets[presetName] = { ...presets[presetName], ...chosen };
+                if (presetName !== undefined) {
+                  const existing: WorkerPresetExecution = presets[presetName] ?? {};
+                  const updatedFallback = patchCliFallback(
+                    existing.fallback,
+                    fallbackPatch,
+                    hasFallbackPatch,
+                    clearFallback,
+                    presetName,
+                  );
+                  const updatedPreset: WorkerPresetExecution = {
+                    ...executionOf(existing),
+                    ...chosen,
+                    ...(updatedFallback === undefined ? {} : { fallback: updatedFallback }),
+                  };
+                  if (Object.keys(updatedPreset).length === 0) {
+                    delete presets[presetName];
+                  } else {
+                    presets[presetName] = updatedPreset;
+                  }
                 } else if (clearPreset !== undefined) {
                   delete presets[clearPreset];
                 }
                 next.presets = Object.keys(presets).length === 0 ? undefined : presets;
               } else {
+                const updatedFallback = patchCliFallback(
+                  live.worker.fallback,
+                  fallbackPatch,
+                  hasFallbackPatch,
+                  clearFallback,
+                );
                 next = {
                   ...workerDefaults(),
                   ...chosen,
+                  ...(updatedFallback === undefined ? {} : { fallback: updatedFallback }),
                   ...(live.worker.presets === undefined ? {} : { presets: live.worker.presets }),
                 };
-                if (!clearFallback) {
-                  const target = { ...live.worker.fallback, ...fallbackPatch };
-                  if (target.providerId !== undefined || target.model !== undefined) {
-                    next.fallback = target;
-                  }
-                }
               }
             }
-            const stored = await setWorkerConfig(next);
+            const warnings: string[] = [];
+            const stored = await setWorkerConfig(next, warnings);
             return render(
               input.options.json,
               stored,
               `Workers run as: ${describeWorkerExecution(stored)}${describeFallback(stored.fallback)}${describePresets(stored.presets)}`,
+              formatWarningStderr(warnings),
             );
           },
         }),
@@ -4446,6 +5179,8 @@ export default async function plugin(bb: BbPluginApi) {
           const discovered = await loadWorkerCatalog(bb, signal);
           if (signal.aborted || disposed) return;
           catalog = discovered.catalog;
+          providerModels = discovered.providerModels;
+          unavailableProviders = discovered.unavailableProviders;
           providerPermissionModes = discovered.permissionModes;
           catalogReady = true;
           // Use the current mirrors, including edits made while discovery was

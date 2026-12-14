@@ -99,6 +99,49 @@ export interface WorkerExecution {
   permissionMode?: PermissionMode;
 }
 
+/** The five spawnable fields of {@link WorkerExecution}, excluding nested `fallback` and `presets`. */
+export const WORKER_EXECUTION_FIELDS = [
+  "providerId",
+  "model",
+  "reasoningLevel",
+  "serviceTier",
+  "permissionMode",
+] as const satisfies readonly (keyof WorkerExecution)[];
+
+function copyExecutionField<K extends (typeof WORKER_EXECUTION_FIELDS)[number]>(
+  target: WorkerExecution,
+  source: WorkerExecution,
+  field: K,
+): void {
+  const value = source[field];
+  if (value !== undefined) target[field] = value;
+}
+
+/**
+ * Extract only the five {@link WorkerExecution} fields, dropping `undefined`
+ * entries and any nested `fallback` or `presets` keys.
+ */
+export function executionFields(exec: WorkerExecution): WorkerExecution {
+  const result: WorkerExecution = {};
+  for (const field of WORKER_EXECUTION_FIELDS) {
+    copyExecutionField(result, exec, field);
+  }
+  return result;
+}
+
+/**
+ * Extract only the fields stored for a preset fallback: `providerId`, `model`,
+ * and optional `permissionMode`. Dropping `reasoningLevel` and `serviceTier`
+ * across all write paths lets retries keep the lane's reasoning.
+ */
+export function presetFallbackFields(exec: WorkerExecution): WorkerExecution {
+  return {
+    ...(exec.providerId === undefined ? {} : { providerId: exec.providerId }),
+    ...(exec.model === undefined ? {} : { model: exec.model }),
+    ...(exec.permissionMode === undefined ? {} : { permissionMode: exec.permissionMode }),
+  };
+}
+
 /**
  * The unit classes an execution preset can name: the delegate-mode recipes, as
  * one word the orchestrator can pass instead of five ids.
@@ -233,6 +276,22 @@ export function subagentsOf(row: WorkRowLike, providerId?: string): string[] | n
 }
 
 /**
+ * What the plugin stores for one saved worker kind: its execution overrides,
+ * plus an optional fallback of its own.
+ *
+ * Separate from {@link WorkerExecution} for the same reason {@link WorkerConfig}
+ * is: `fallback` must never reach `threads.spawn`, so the server strips it when
+ * composing a spawn request.
+ */
+export interface WorkerPresetExecution extends WorkerExecution {
+  /**
+   * The fallback a delegation naming this preset retries on; absent means the
+   * worker-level fallback applies.
+   */
+  fallback?: WorkerExecution;
+}
+
+/**
  * What the plugin stores for workers: the execution every delegation starts on,
  * plus the one to retry with when a worker fails.
  *
@@ -249,7 +308,61 @@ export interface WorkerConfig extends WorkerExecution {
    * `research` can mean a cheaper model and a read-only access on whatever the
    * workers already run on.
    */
-  presets?: Partial<Record<WorkerPresetName, WorkerExecution>>;
+  presets?: Partial<Record<WorkerPresetName, WorkerPresetExecution>>;
+}
+
+/**
+ * True when `execution` names at least one defined {@link WorkerExecution} field
+ * (ignoring nested `fallback` or `presets` keys if a superset object is passed).
+ */
+export function isNonEmptyExecution(
+  execution: WorkerExecution | null | undefined,
+): execution is WorkerExecution {
+  if (execution === null || execution === undefined) return false;
+  return WORKER_EXECUTION_FIELDS.some((field) => execution[field] !== undefined);
+}
+
+/**
+ * Strip `undefined` fields and empty nested `fallback` containers from a
+ * presets map, dropping unknown preset names and entries that end up empty.
+ * Returns `undefined` when no non-empty preset remains.
+ */
+export function cleanPresets(
+  presets: Partial<Record<WorkerPresetName, WorkerPresetExecution>> | undefined,
+): Partial<Record<WorkerPresetName, WorkerPresetExecution>> | undefined {
+  if (presets === undefined) return undefined;
+  const cleaned: Partial<Record<WorkerPresetName, WorkerPresetExecution>> = {};
+  for (const [name, preset] of Object.entries(presets)) {
+    if (!isOneOf(WORKER_PRESETS, name) || preset === undefined) continue;
+    const cleanedExecution = executionFields(preset);
+    const cleanedFallback = isNonEmptyExecution(preset.fallback)
+      ? presetFallbackFields(preset.fallback)
+      : undefined;
+    const cleanedPreset: WorkerPresetExecution = {
+      ...cleanedExecution,
+      ...(isNonEmptyExecution(cleanedFallback) ? { fallback: cleanedFallback } : {}),
+    };
+    if (Object.keys(cleanedPreset).length > 0) {
+      cleaned[name] = cleanedPreset;
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+/**
+ * Effective retry target for a delegation naming `preset`: the preset's own
+ * fallback when set, otherwise the worker-level fallback. An empty object
+ * counts as unset.
+ */
+export function fallbackFor(
+  config: WorkerConfig | undefined,
+  preset: WorkerPresetName | undefined,
+): WorkerExecution | undefined {
+  if (config === undefined) return undefined;
+  const presetFallback =
+    preset === undefined ? undefined : config.presets?.[preset]?.fallback;
+  if (isNonEmptyExecution(presetFallback)) return presetFallback;
+  return isNonEmptyExecution(config.fallback) ? config.fallback : undefined;
 }
 
 /** One model the SDK's own picker offers, with the provider that serves it. */
@@ -2695,11 +2808,22 @@ function workerBudget(config: WorkerConfig | undefined): string {
     parts.length === 0
       ? "Workers run on this project's own execution defaults."
       : `Workers default to ${parts.join(", ")}, set by this plugin.`;
-  const fallback = exec.fallback;
-  if (fallback === undefined) return execution;
+  const fallback = isNonEmptyExecution(exec.fallback) ? exec.fallback : undefined;
+  const hasPresetFallback = WORKER_PRESETS.some((name) =>
+    isNonEmptyExecution(exec.presets?.[name]?.fallback),
+  );
   // The orchestrator must not re-do a failed worker's unit by hand: the
   // delegation call already retried it.
-  return `${execution} A failed worker is retried once on \`${fallback.model ?? "the project default"}\` first.`;
+  const workerRetry =
+    fallback === undefined
+      ? ""
+      : ` A failed worker is retried once on \`${fallback.model ?? "the project default"}\` first.`;
+  const presetRetry = !hasPresetFallback
+    ? ""
+    : fallback === undefined
+      ? " Saved kinds with their own fallback retry once on it."
+      : " Saved kinds with their own fallback retry on it instead.";
+  return `${execution}${workerRetry}${presetRetry}`;
 }
 
 /**

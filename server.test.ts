@@ -104,6 +104,7 @@ interface ProviderCatalogFixture {
     capabilities?: { permissionModes?: readonly string[] };
   }[];
   models?: Record<string, { id: string }[]>;
+  failLoad?: boolean;
 }
 
 /** The retry target the delegation-failure tests store. */
@@ -173,6 +174,9 @@ async function load(
     sdk: {
       providers: {
         models: async ({ providerId }: { providerId?: string } = {}) => {
+          if (catalog.failLoad) {
+            throw new Error("catalog offline");
+          }
           if (providerId !== undefined) {
             return {
               providers: [],
@@ -272,7 +276,12 @@ async function load(
   await plugin(host.bb);
   // The real host starts services after registration; the official fake host
   // drives them explicitly. Most tests exercise the ready steady state.
-  await host.harness.behavior.runService("worker-catalog").done;
+  if (catalog.failLoad) {
+    host.harness.behavior.runService("worker-catalog");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } else {
+    await host.harness.behavior.runService("worker-catalog").done;
+  }
   await host.harness.behavior.runService("queue-recovery").done;
   // Keep request call counts separate from startup reads. startup.test.ts
   // covers unresolved, failed, and disposed discovery independently.
@@ -5077,8 +5086,7 @@ describe("CLI worker flags and tool metadata", () => {
     const { harness } = await load({}, undefined, CATALOG);
     const conflicts: string[][] = [
       ["worker", "--clear", "--model", "claude-opus-5-5"],
-      ["worker", "--preset", "build", "--fallback-model", "claude-opus-5-5"],
-      ["worker", "--preset", "build", "--clear-fallback"],
+      ["worker", "--preset", "build", "--clear-fallback", "--fallback-model", "claude-opus-5-5"],
       ["worker", "--preset", "build", "--clear-preset", "research"],
       ["worker", "--clear-all", "--model", "claude-opus-5-5"],
       ["worker", "--clear-all", "--clear"],
@@ -5337,6 +5345,10 @@ describe("project worker RPC ({ own, effective })", () => {
           review: reviewPreset,
         },
       },
+      warnings: [
+        'Provider "claude-code" did not report supported permission modes; allowing permissionMode without capability verification.',
+        'Provider "acp-omp" did not report supported permission modes; allowing permissionMode without capability verification.',
+      ],
     });
 
     // Updating global later updates effective inherited fields while preserving project own overrides.
@@ -5952,5 +5964,2959 @@ describe("shared pinned-field descriptions and verifier brief truncation", () =>
       pi: ["full"],
       "claude-code": ["accept-edits", "auto", "full"],
     });
+  });
+});
+
+describe("per-preset worker fallback", () => {
+  const PERMISSION_CATALOG: ProviderCatalogFixture = {
+    providers: [
+      { id: "pi", available: true, capabilities: { permissionModes: ["full"] } },
+      {
+        id: "claude-code",
+        available: true,
+        capabilities: { permissionModes: ["auto", "accept-edits", "full"] },
+      },
+      {
+        id: "acp-omp",
+        available: true,
+        capabilities: { permissionModes: ["auto", "accept-edits", "full"] },
+      },
+    ],
+    models: {
+      pi: [{ id: "pi-fast" }],
+      "claude-code": [{ id: "claude-opus-5-5" }, { id: "claude-haiku-4-5-20251001" }],
+      "acp-omp": [{ id: "command-code/deepseek/deepseek-v4.1-flash-fast" }],
+    },
+  };
+
+  it("retries a failed preset delegation on the preset fallback and preserves preset reasoning and permission", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+          },
+        },
+      },
+    });
+    await enable(harness);
+
+    let started = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: started++ === 0 ? "th_preset_first" : "th_preset_retry",
+        parentThreadId: THREAD,
+      });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "th_preset_first" ? "error" : "idle",
+      }),
+    );
+
+    const result = await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Audit the diff", preset: "review" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "high",
+      permissionMode: "accept-edits",
+    });
+    // The retry targets the preset's fallback (haiku), not the worker-level fallback (opus),
+    // and keeps the lane's reasoning and permission unless the fallback overrides them.
+    expect(spawned[1]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      reasoningLevel: "high",
+      permissionMode: "accept-edits",
+    });
+    expect(result).toContain("claude-haiku-4-5-20251001");
+  });
+
+  it("retries a preset without its own fallback on the worker-level fallback", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      fallback: { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      presets: {
+        build: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "medium",
+        },
+      },
+    });
+    await enable(harness);
+
+    let started = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: started++ === 0 ? "th_build_first" : "th_build_retry",
+        parentThreadId: THREAD,
+      });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "th_build_first" ? "error" : "idle",
+      }),
+    );
+
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Implement feature", preset: "build" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "medium",
+    });
+    expect(spawned[1]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      reasoningLevel: "medium",
+    });
+  });
+
+  it("never passes a preset fallback key to threads.spawn on primary or retry spawns", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+            permissionMode: "auto",
+          },
+        },
+        research: {
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+          },
+        },
+      },
+    });
+    await enable(harness);
+
+    let attempts = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      attempts += 1;
+      if (attempts === 1) throw new Error("primary start failure");
+      return makeThreadResponse({ id: `th_w${attempts}`, parentThreadId: THREAD });
+    });
+
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Review PR", preset: "review" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Inspect repo", preset: "research", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    expect(spawned).toHaveLength(3);
+    for (const call of spawned) {
+      expect(call).not.toHaveProperty("fallback");
+      expect(call).not.toHaveProperty("presets");
+    }
+    expect(spawned[1]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      permissionMode: "auto",
+    });
+    // Fallback-only preset inherits the worker execution for its primary spawn.
+    expect(spawned[2]).toMatchObject({
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+    });
+  });
+
+  it("sets, patches, and clears a preset fallback from the CLI while keeping preset execution and worker fallback", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+        },
+      },
+    });
+
+    // Set preset fallback without altering preset execution fields or worker fallback.
+    const setRes = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--fallback-provider",
+      "claude-code",
+      "--fallback-model",
+      "claude-haiku-4-5-20251001",
+    ]);
+    expect(setRes.exitCode).toBe(0);
+    let stored = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(stored).toMatchObject({
+      fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+          fallback: { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+        },
+      },
+    });
+
+    // Patch preset fallback permission alone, preserving stored fallback provider/model and preset execution.
+    const patchRes = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--fallback-permission",
+      "auto",
+    ]);
+    expect(patchRes.exitCode).toBe(0);
+    stored = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(stored).toMatchObject({
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+            permissionMode: "auto",
+          },
+        },
+      },
+    });
+
+    // Clear only the preset fallback; preset execution and worker-level fallback remain intact.
+    const clearRes = await harness.behavior.runCli(["worker", "--preset", "review", "--clear-fallback"]);
+    expect(clearRes.exitCode).toBe(0);
+    stored = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(stored).toMatchObject({
+      fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+        },
+      },
+    });
+    expect((stored.presets as Record<string, Record<string, unknown>>).review).not.toHaveProperty("fallback");
+  });
+
+  it("creates a fallback-only preset when the preset does not exist yet and removes it cleanly when cleared", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    const created = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "research",
+      "--fallback-provider",
+      "claude-code",
+      "--fallback-model",
+      "claude-haiku-4-5-20251001",
+    ]);
+    expect(created.exitCode).toBe(0);
+    expect(created.stdout).toContain("preset research: fallback");
+
+    const stored = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(stored.presets).toEqual({
+      research: {
+        fallback: {
+          providerId: "claude-code",
+          model: "claude-haiku-4-5-20251001",
+        },
+      },
+    });
+
+    // Clearing the fallback of a fallback-only preset drops the empty preset instead of storing {}.
+    const cleared = await harness.behavior.runCli(["worker", "--preset", "research", "--clear-fallback"]);
+    expect(cleared.exitCode).toBe(0);
+    const after = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(after.presets).toBeUndefined();
+  });
+
+  it("refuses incomplete preset fallback flags with a clear error naming --fallback-provider and --fallback-model", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    const missingProvider = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "build",
+      "--fallback-model",
+      "claude-opus-5-5",
+      "--json",
+    ]);
+    expect(missingProvider.exitCode).toBe(1);
+    expect(JSON.parse(missingProvider.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "invalid_fallback" },
+    });
+    expect(`${missingProvider.stdout}\n${missingProvider.stderr}`).toMatch(
+      /--fallback-provider.*--fallback-model/,
+    );
+
+    const missingModel = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "build",
+      "--fallback-provider",
+      "claude-code",
+      "--json",
+    ]);
+    expect(missingModel.exitCode).toBe(1);
+    expect(JSON.parse(missingModel.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "invalid_fallback" },
+    });
+    expect(`${missingModel.stdout}\n${missingModel.stderr}`).toMatch(
+      /--fallback-provider.*--fallback-model/,
+    );
+
+    const permissionOnly = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "build",
+      "--fallback-permission",
+      "auto",
+      "--json",
+    ]);
+    expect(permissionOnly.exitCode).toBe(1);
+    expect(JSON.parse(permissionOnly.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "invalid_fallback" },
+    });
+    expect(`${permissionOnly.stdout}\n${permissionOnly.stderr}`).toMatch(
+      /--fallback-provider.*--fallback-model/,
+    );
+  });
+
+  it("validates catalog membership and supported permission modes for preset fallbacks in CLI and RPC", async () => {
+    const { harness } = await load({}, undefined, PERMISSION_CATALOG);
+
+    const unknownProvider = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--fallback-provider",
+      "gone",
+      "--fallback-model",
+      "pi-fast",
+    ]);
+    expect(unknownProvider.exitCode).toBe(1);
+    expect(`${unknownProvider.stdout}\n${unknownProvider.stderr}`).toMatch(/Unknown worker provider "gone"/);
+
+    const badPermCli = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--fallback-provider",
+      "pi",
+      "--fallback-model",
+      "pi-fast",
+      "--fallback-permission",
+      "accept-edits",
+    ]);
+    expect(badPermCli.exitCode).toBe(1);
+    expect(`${badPermCli.stdout}\n${badPermCli.stderr}`).toMatch(
+      /preset "review" fallback.*Supported permission modes for "pi": full/,
+    );
+
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: { providerId: "pi", model: "pi-fast", permissionMode: "accept-edits" },
+          },
+        },
+      }),
+    ).rejects.toThrow(/preset "review" fallback.*Supported permission modes for "pi": full/);
+
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          presets: {
+            build: {
+              fallback: { providerId: "pi", model: "pi-fast", permissionMode: "accept-edits" },
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow(/preset "build" fallback.*Supported permission modes for "pi": full/);
+  });
+
+  it("refuses preset fallback writes and clears from a recorded worker thread", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await enable(harness, THREAD);
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Do work", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    const setAttempt = await harness.behavior.runCli(
+      [
+        "worker",
+        "--preset",
+        "review",
+        "--fallback-provider",
+        "claude-code",
+        "--fallback-model",
+        "claude-haiku-4-5-20251001",
+      ],
+      { threadId: WORKER },
+    );
+    expect(setAttempt.exitCode).toBe(1);
+    expect(`${setAttempt.stdout}\n${setAttempt.stderr}`).toMatch(/worker/i);
+
+    const clearAttempt = await harness.behavior.runCli(
+      ["worker", "--preset", "review", "--clear-fallback"],
+      { threadId: WORKER },
+    );
+    expect(clearAttempt.exitCode).toBe(1);
+    expect(`${clearAttempt.stdout}\n${clearAttempt.stderr}`).toMatch(/worker/i);
+
+    const config = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(config.presets).toBeUndefined();
+  });
+
+  it("shows preset fallback in worker, status, and scope text output and includes it in JSON", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await enable(harness, THREAD);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+          },
+        },
+      },
+    });
+
+    const workerText = await harness.behavior.runCli(["worker"]);
+    expect(workerText.exitCode).toBe(0);
+    expect(workerText.stdout).toContain(
+      "preset review: provider claude-code, model claude-opus-5-5, reasoning high, fallback provider claude-code, model claude-haiku-4-5-20251001",
+    );
+
+    const workerJson = await harness.behavior.runCli(["worker", "--json"]);
+    expect(workerJson.exitCode).toBe(0);
+    expect(JSON.parse(workerJson.stdout)).toMatchObject({
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+          },
+        },
+      },
+    });
+
+    const statusText = await harness.behavior.runCli(["status", "--thread", THREAD]);
+    expect(statusText.exitCode).toBe(0);
+    expect(statusText.stdout).toContain(
+      "preset review: provider claude-code, model claude-opus-5-5, reasoning high, fallback provider claude-code, model claude-haiku-4-5-20251001",
+    );
+
+    const scopeGlobalText = await harness.behavior.runCli(["scope", "--global"]);
+    expect(scopeGlobalText.exitCode).toBe(0);
+    expect(scopeGlobalText.stdout).toContain(
+      "preset review: provider claude-code, model claude-opus-5-5, reasoning high, fallback provider claude-code, model claude-haiku-4-5-20251001",
+    );
+  });
+
+  it("round-trips preset fallbacks through global and project worker RPC and drops empty preset fallbacks", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    const globalConfig = {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      presets: {
+        build: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+          },
+        },
+      },
+    };
+    const savedGlobal = await harness.behavior.callRpc("set_worker_execution", globalConfig);
+    expect(savedGlobal).toEqual(globalConfig);
+
+    const projectReview = {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "high" as const,
+      fallback: {
+        providerId: "acp-omp",
+        model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      },
+    };
+    const savedProject = await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { presets: { review: projectReview } },
+    });
+    expect(savedProject).toEqual({
+      own: { presets: { review: projectReview } },
+      effective: {
+        ...globalConfig,
+        presets: {
+          build: globalConfig.presets.build,
+          review: projectReview,
+        },
+      },
+    });
+
+    // Empty preset fallback container is stripped cleanly while keeping the preset execution.
+    const strippedFallback = await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: {
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: {},
+          },
+        },
+      },
+    });
+    expect(strippedFallback).toMatchObject({
+      own: {
+        presets: {
+          review: { providerId: "claude-code", model: "claude-opus-5-5" },
+        },
+      },
+    });
+    expect(
+      ((strippedFallback as { own: { presets: Record<string, Record<string, unknown>> } }).own.presets.review),
+    ).not.toHaveProperty("fallback");
+
+    // A preset holding only an empty fallback collapses to empty own override.
+    const cleared = await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { presets: { review: { fallback: {} } } },
+    });
+    expect(cleared).toMatchObject({
+      own: {},
+      effective: globalConfig,
+    });
+  });
+
+  it("drops a retired preset fallback on load while keeping valid preset execution", async () => {
+    const { harness } = await load({}, undefined, CATALOG, {
+      worker: {
+        providerId: "acp-omp",
+        model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: { providerId: "acp-omp", model: "command-code/retired/model" },
+          },
+          research: {
+            fallback: { providerId: "gone", model: "command-code/retired/model" },
+          },
+        },
+      },
+    });
+
+    const config = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(config).toEqual({
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+        },
+        research: {
+          fallback: { providerId: "gone", model: "command-code/retired/model" },
+        },
+      },
+    });
+  });
+
+  it("retries a project preset without a fallback on the worker-level fallback, not the global preset fallback", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-omp",
+      model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+      fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+      presets: {
+        build: {
+          providerId: "acp-omp",
+          model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+          fallback: { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+        },
+      },
+    });
+    await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: {
+        presets: {
+          build: {
+            providerId: "acp-omp",
+            model: "command-code/deepseek/deepseek-v4.1-flash-fast",
+            reasoningLevel: "high",
+          },
+        },
+      },
+    });
+    await enable(harness);
+
+    let started = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: started++ === 0 ? "th_proj_first" : "th_proj_retry",
+        parentThreadId: THREAD,
+      });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        parentThreadId: THREAD,
+        status: threadId === "th_proj_first" ? "error" : "idle",
+      }),
+    );
+    harness.inspection.sdk.stub("threads.output", async () => ({ output: "Retried on worker fallback." }));
+
+    const result = await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Build project change", preset: "build" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "high",
+    });
+    expect(String(result)).toContain("claude-opus-5-5");
+    expect(String(result)).not.toContain("claude-haiku-4-5-20251001");
+  });
+
+  it("refuses unsupported effective retry permissions at save time for preset and worker fallbacks", async () => {
+    const { harness } = await load({}, undefined, PERMISSION_CATALOG);
+
+    // Preset with accept-edits on claude-code + pi preset fallback with no explicit permission:
+    // effective retry permission inherits accept-edits, which pi does not support.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+            fallback: { providerId: "pi", model: "pi-fast" },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(preset "review" fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // Worker with accept-edits + preset without permission + pi preset fallback without permission.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        permissionMode: "accept-edits",
+        presets: {
+          build: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: { providerId: "pi", model: "pi-fast" },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(preset "build" fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // Worker with accept-edits + worker-level pi fallback without explicit permission.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        permissionMode: "accept-edits",
+        fallback: { providerId: "pi", model: "pi-fast" },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(worker fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // Same refusal through the CLI when adding a pi fallback to an accept-edits preset.
+    const setPreset = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--provider",
+      "claude-code",
+      "--model",
+      "claude-opus-5-5",
+      "--permission",
+      "accept-edits",
+    ]);
+    expect(setPreset.exitCode).toBe(0);
+    const badCliFallback = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--fallback-provider",
+      "pi",
+      "--fallback-model",
+      "pi-fast",
+    ]);
+    expect(badCliFallback.exitCode).toBe(1);
+    expect(`${badCliFallback.stdout}\n${badCliFallback.stderr}`).toMatch(
+      /preset "review" fallback.*Supported permission modes for "pi": full/,
+    );
+
+    // Explicitly overriding the pi fallback permission to full succeeds.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        permissionMode: "accept-edits",
+        fallback: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+            fallback: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+          },
+        },
+      }),
+    ).resolves.toMatchObject({
+      fallback: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+    });
+
+    // Project scope: inheriting global accept-edits worker permission (with no global fallback
+    // permission override) rejects a project pi fallback without permission.
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      permissionMode: "accept-edits",
+    });
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          fallback: { providerId: "pi", model: "pi-fast" },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(worker fallback\)\. Supported permission modes for "pi": full\./,
+    );
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          presets: {
+            build: {
+              providerId: "claude-code",
+              model: "claude-opus-5-5",
+              fallback: { providerId: "pi", model: "pi-fast" },
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(preset "build" fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // All-pi config with full or unset permissions saves cleanly.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "pi-fast",
+        permissionMode: "full",
+        fallback: { providerId: "pi", model: "pi-fast" },
+        presets: {
+          build: { providerId: "pi", model: "pi-fast", fallback: { providerId: "pi", model: "pi-fast" } },
+          review: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+        },
+      }),
+    ).resolves.toMatchObject({ providerId: "pi", model: "pi-fast" });
+  });
+
+  it("allows saving an effective retry permission with a warning when provider capabilities cannot be read", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    harness.inspection.sdk.stub("providers.models", async () => {
+      throw new Error("capability endpoint offline");
+    });
+
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+            fallback: { providerId: "acp-omp", model: "command-code/deepseek/deepseek-v4.1-flash-fast" },
+          },
+        },
+      }),
+    ).resolves.toMatchObject({
+      presets: {
+        review: {
+          permissionMode: "accept-edits",
+          fallback: { providerId: "acp-omp", model: "command-code/deepseek/deepseek-v4.1-flash-fast" },
+        },
+      },
+    });
+    expect(
+      harness.inspection.logEntries.some(
+        (entry) => entry.level === "warn" && entry.message.includes("supported permission modes"),
+      ),
+    ).toBe(true);
+  });
+
+  it("labels a worker-level fallback retry error as worker fallback even when the delegation used a preset", async () => {
+    const { harness } = await load({}, undefined, PERMISSION_CATALOG, {
+      worker: {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: { providerId: "pi", model: "pi-fast" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+          },
+        },
+      },
+    });
+    await enable(harness);
+
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: "th_first_fail", parentThreadId: THREAD });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({ id: threadId, parentThreadId: THREAD, status: "error" }),
+    );
+
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Review diff", preset: "review" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(worker fallback\)\. Supported permission modes for "pi": full\./,
+    );
+  });
+
+  it("refuses a lone --fallback-permission without --preset when no worker-level fallback is stored", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+
+    const permissionOnly = await harness.behavior.runCli([
+      "worker",
+      "--fallback-permission",
+      "auto",
+      "--json",
+    ]);
+    expect(permissionOnly.exitCode).toBe(1);
+    expect(JSON.parse(permissionOnly.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "invalid_fallback" },
+    });
+    expect(`${permissionOnly.stdout}\n${permissionOnly.stderr}`).toMatch(
+      /--fallback-provider.*--fallback-model/,
+    );
+
+    const missingModel = await harness.behavior.runCli([
+      "worker",
+      "--fallback-provider",
+      "claude-code",
+      "--json",
+    ]);
+    expect(missingModel.exitCode).toBe(1);
+    expect(JSON.parse(missingModel.stdout)).toMatchObject({
+      ok: false,
+      error: { code: "invalid_fallback" },
+    });
+    expect(`${missingModel.stdout}\n${missingModel.stderr}`).toMatch(
+      /--fallback-provider.*--fallback-model/,
+    );
+
+    // Once a worker-level fallback is stored, --fallback-permission patches it in place.
+    const setFallback = await harness.behavior.runCli([
+      "worker",
+      "--fallback-provider",
+      "claude-code",
+      "--fallback-model",
+      "claude-opus-5-5",
+    ]);
+    expect(setFallback.exitCode).toBe(0);
+    const patched = await harness.behavior.runCli([
+      "worker",
+      "--fallback-permission",
+      "auto",
+    ]);
+    expect(patched.exitCode).toBe(0);
+    const stored = (await harness.behavior.callRpc("get_worker_execution", null)) as Record<string, unknown>;
+    expect(stored.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      permissionMode: "auto",
+    });
+  });
+
+  it("refuses saving a preset without its own fallback when its permission is unsupported by the worker fallback", async () => {
+    const { harness } = await load({}, undefined, PERMISSION_CATALOG);
+
+    // Global: review preset sets accept-edits (no own fallback) while worker fallback is pi (unset permission).
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: { providerId: "pi", model: "pi-fast" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(worker fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // Setting an explicit supported permissionMode on the worker fallback allows the save.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+          },
+        },
+      }),
+    ).resolves.toMatchObject({
+      fallback: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+    });
+
+    // Project scope: global has pi worker fallback (unset permission); adding a project preset with accept-edits fails.
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallback: { providerId: "pi", model: "pi-fast" },
+      presets: {},
+    });
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          presets: {
+            review: {
+              providerId: "claude-code",
+              model: "claude-opus-5-5",
+              permissionMode: "accept-edits",
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(worker fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // Project scope: global has review preset (accept-edits, no own fallback); adding a project pi worker fallback fails.
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          permissionMode: "accept-edits",
+        },
+      },
+    });
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          fallback: { providerId: "pi", model: "pi-fast" },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "accept-edits" \(worker fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // All-pi live-like config (worker + presets + pi fallbacks with full/unset) still saves cleanly.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "pi-fast",
+        permissionMode: "full",
+        fallback: { providerId: "pi", model: "pi-fast" },
+        presets: {
+          build: { providerId: "pi", model: "pi-fast", fallback: { providerId: "pi", model: "pi-fast" } },
+          review: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+          research: { providerId: "pi", model: "pi-fast" },
+        },
+      }),
+    ).resolves.toMatchObject({ providerId: "pi", model: "pi-fast" });
+  });
+
+  it("allows saving a preset without own fallback against a worker fallback with a warning when capabilities are unreadable", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    harness.inspection.sdk.stub("providers.models", async () => {
+      throw new Error("capability endpoint offline");
+    });
+
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: { providerId: "acp-omp", model: "command-code/deepseek/deepseek-v4.1-flash-fast" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            permissionMode: "accept-edits",
+          },
+        },
+      }),
+    ).resolves.toMatchObject({
+      fallback: { providerId: "acp-omp", model: "command-code/deepseek/deepseek-v4.1-flash-fast" },
+    });
+    expect(
+      harness.inspection.logEntries.some(
+        (entry) => entry.level === "warn" && entry.message.includes("supported permission modes"),
+      ),
+    ).toBe(true);
+  });
+
+  it("validates inherited presets with their own fallback when project scope changes worker permissionMode", async () => {
+    const REPRO_CATALOG: ProviderCatalogFixture = {
+      providers: [
+        { id: "pi", available: true, capabilities: { permissionModes: ["full"] } },
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["auto", "accept-edits", "full"] },
+        },
+      ],
+      models: {
+        pi: [{ id: "anthropic/claude-haiku-5-5" }, { id: "pi-fast" }],
+        "claude-code": [{ id: "claude-opus-5-5" }],
+      },
+    };
+    const { harness } = await load({}, undefined, REPRO_CATALOG);
+
+    // Global worker on claude-code with review preset carrying its own pi fallback (unset permissions).
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      presets: {
+        review: {
+          reasoningLevel: "high",
+          fallback: { providerId: "pi", model: "anthropic/claude-haiku-5-5" },
+        },
+      },
+    });
+
+    // Global scope rejects setting permissionMode: auto because review's pi fallback inherits auto.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        permissionMode: "auto",
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(preset "review" fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // Project scope must also reject setting permissionMode: auto against the inherited review preset fallback.
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: { permissionMode: "auto" },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(preset "review" fallback\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // All-pi live-like config with full/unset permissions and pi fallbacks passes at both global and project scope.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "pi-fast",
+        permissionMode: "full",
+        fallback: { providerId: "pi", model: "anthropic/claude-haiku-5-5" },
+        presets: {
+          build: {
+            providerId: "pi",
+            model: "pi-fast",
+            fallback: { providerId: "pi", model: "anthropic/claude-haiku-5-5" },
+          },
+          review: {
+            reasoningLevel: "high",
+            fallback: { providerId: "pi", model: "anthropic/claude-haiku-5-5" },
+          },
+          research: { providerId: "pi", model: "pi-fast" },
+        },
+      }),
+    ).resolves.toMatchObject({ providerId: "pi", model: "pi-fast" });
+
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: { permissionMode: "full" },
+      }),
+    ).resolves.toMatchObject({
+      own: { permissionMode: "full" },
+      effective: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+    });
+  });
+
+  it("rejects merged fallbacks whose model does not belong to the merged provider, and allows with warning when catalog is unreadable", async () => {
+    const { harness } = await load({}, undefined, PERMISSION_CATALOG);
+
+    // Global sets a claude-code worker fallback.
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallback: { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+    });
+
+    // Project overrides only providerId to pi -> merged fallback (pi + claude-haiku-4-5-20251001) mismatches catalog.
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: { fallback: { providerId: "pi" } },
+      }),
+    ).rejects.toThrow(
+      /Model "claude-haiku-4-5-20251001" does not belong to provider "pi" \(worker fallback\)/,
+    );
+
+    // Project overrides only model to pi-fast -> merged fallback (claude-code + pi-fast) mismatches catalog.
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: { fallback: { model: "pi-fast" } },
+      }),
+    ).rejects.toThrow(
+      /Model "pi-fast" does not belong to provider "claude-code" \(worker fallback\)/,
+    );
+
+    // Direct preset fallback with mismatched provider and model is also rejected at save time.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: { providerId: "pi", model: "claude-haiku-4-5-20251001" },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Model "claude-haiku-4-5-20251001" does not belong to provider "pi" \(preset "review" fallback\)/,
+    );
+
+    // When the provider catalog could not be loaded (unreadable), save is allowed with a warning.
+    const { harness: offlineHarness } = await load({}, undefined, { failLoad: true });
+    const savedOffline = (await offlineHarness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallback: { providerId: "pi", model: "claude-haiku-4-5-20251001" },
+    })) as { fallback?: unknown; warnings?: string[] };
+    expect(savedOffline.fallback).toEqual({
+      providerId: "pi",
+      model: "claude-haiku-4-5-20251001",
+    });
+    expect(savedOffline.warnings?.some((w) => w.includes("Could not read provider catalog"))).toBe(true);
+    expect(
+      offlineHarness.inspection.logEntries.some(
+        (entry) => entry.level === "warn" && entry.message.includes("Could not read provider catalog"),
+      ),
+    ).toBe(true);
+  });
+
+  it("surfaces unreadable-capabilities warnings in RPC results and CLI text output", async () => {
+    const { harness } = await load({}, undefined, CATALOG);
+    harness.inspection.sdk.stub("providers.models", async () => {
+      throw new Error("capability endpoint offline");
+    });
+
+    // Global RPC returns optional warnings array.
+    const globalResult = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      permissionMode: "accept-edits",
+    })) as { warnings?: string[] };
+    expect(
+      globalResult.warnings?.some((w) =>
+        w.includes('Could not read supported permission modes for provider "claude-code"'),
+      ),
+    ).toBe(true);
+
+    // Project RPC returns optional warnings array.
+    const projectResult = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { permissionMode: "auto" },
+    })) as { warnings?: string[] };
+    expect(
+      projectResult.warnings?.some((w) =>
+        w.includes('Could not read supported permission modes for provider "claude-code"'),
+      ),
+    ).toBe(true);
+
+    // Worker CLI emits the warning on stderr while keeping stdout clean.
+    const cliResult = await harness.behavior.runCli([
+      "worker",
+      "--provider",
+      "claude-code",
+      "--model",
+      "claude-opus-5-5",
+      "--permission",
+      "auto",
+    ]);
+    expect(cliResult.exitCode).toBe(0);
+    expect(cliResult.stdout).not.toContain("Warning:");
+    expect(cliResult.stderr).toContain(
+      'Warning: Could not read supported permission modes for provider "claude-code"',
+    );
+  });
+
+  it("accepts and preserves an ambiguous model id with an explicit second provider at worker, preset, fallback, load, and delegation levels while refusing truly mismatched pairs", async () => {
+    const sharedModelCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }],
+        "acp-antigravity": [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }],
+        pi: [{ id: "anthropic/claude-opus-5-5" }],
+      },
+    };
+
+    const { harness } = await load({ workerModelPolicy: "flexible" }, undefined, sharedModelCatalog);
+
+    // Exact H1 repro: pi primary + acp-antigravity preset fallback on a shared model id.
+    const reproSaved = await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "pi",
+      model: "anthropic/claude-opus-5-5",
+      permissionMode: "full",
+      presets: {
+        build: {
+          fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+        },
+      },
+    });
+    expect(reproSaved).toEqual({
+      providerId: "pi",
+      model: "anthropic/claude-opus-5-5",
+      permissionMode: "full",
+      presets: {
+        build: {
+          fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+        },
+      },
+    });
+
+    // Explicit second provider is preserved at worker, worker fallback, preset, and preset fallback levels,
+    // while a model-only preset still resolves to the first catalog provider.
+    const fullSaved = await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "acp-antigravity",
+      model: "claude-opus-5-5",
+      permissionMode: "auto",
+      fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+      presets: {
+        build: {
+          providerId: "acp-antigravity",
+          model: "claude-sonnet-5-5",
+          fallback: { providerId: "acp-antigravity", model: "claude-opus-5-5" },
+        },
+        review: {
+          model: "claude-sonnet-5-5",
+        },
+      },
+    });
+    expect(fullSaved).toEqual({
+      providerId: "acp-antigravity",
+      model: "claude-opus-5-5",
+      permissionMode: "auto",
+      fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+      presets: {
+        build: {
+          providerId: "acp-antigravity",
+          model: "claude-sonnet-5-5",
+          fallback: { providerId: "acp-antigravity", model: "claude-opus-5-5" },
+        },
+        review: {
+          providerId: "claude-code",
+          model: "claude-sonnet-5-5",
+        },
+      },
+    });
+
+    // A truly mismatched fallback pair is still refused, naming all providers that serve the model.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "anthropic/claude-opus-5-5",
+        permissionMode: "full",
+        presets: {
+          build: {
+            fallback: { providerId: "pi", model: "claude-sonnet-5-5" },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Model "claude-sonnet-5-5" does not belong to provider "pi" \(preset "build" fallback\) \(it belongs to "claude-code", "acp-antigravity"\)/,
+    );
+
+    // Delegation with an explicit second provider succeeds on that provider; truly mismatched pin is refused.
+    await enable(harness);
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      {
+        task: "Run on second provider",
+        provider: "acp-antigravity",
+        model: "claude-sonnet-5-5",
+        waitForResult: false,
+      },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.at(-1)).toMatchObject({
+      providerId: "acp-antigravity",
+      model: "claude-sonnet-5-5",
+    });
+
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        {
+          task: "Reject mismatched pin",
+          provider: "pi",
+          model: "claude-sonnet-5-5",
+          waitForResult: false,
+        },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(/pinned provider/);
+
+    // Sanitize on load also preserves an explicit second-provider pair stored in KV.
+    const seeded = {
+      providerId: "acp-antigravity",
+      model: "claude-opus-5-5",
+      fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+      presets: {
+        build: {
+          providerId: "acp-antigravity",
+          model: "claude-sonnet-5-5",
+          fallback: { providerId: "acp-antigravity", model: "claude-opus-5-5" },
+        },
+      },
+    };
+    const { harness: reloaded } = await load({}, undefined, sharedModelCatalog, { worker: seeded });
+    expect(await reloaded.behavior.callRpc("get_worker_execution", null)).toEqual(seeded);
+  });
+
+  it("surfaces a warning in RPC results and CLI output when a provider reports no supported permission modes", async () => {
+    const partialCapabilitiesCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "custom-acp",
+          available: true,
+        },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }],
+        "custom-acp": [{ id: "custom-model" }],
+      },
+    };
+    const { harness } = await load({}, undefined, partialCapabilitiesCatalog);
+    const expectedWarning =
+      'Provider "custom-acp" did not report supported permission modes; allowing permissionMode without capability verification.';
+
+    const globalResult = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "custom-acp",
+      model: "custom-model",
+      permissionMode: "auto",
+    })) as { permissionMode?: string; warnings?: string[] };
+    expect(globalResult.permissionMode).toBe("auto");
+    expect(globalResult.warnings).toEqual([expectedWarning]);
+    expect(
+      harness.inspection.logEntries.some(
+        (entry) => entry.level === "warn" && entry.message === expectedWarning,
+      ),
+    ).toBe(true);
+
+    const projectResult = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { permissionMode: "full" },
+    })) as { own?: { permissionMode?: string }; warnings?: string[] };
+    expect(projectResult.own?.permissionMode).toBe("full");
+    expect(projectResult.warnings).toEqual([expectedWarning]);
+
+    const cliResult = await harness.behavior.runCli([
+      "worker",
+      "--provider",
+      "custom-acp",
+      "--model",
+      "custom-model",
+      "--permission",
+      "auto",
+    ]);
+    expect(cliResult.exitCode).toBe(0);
+    expect(cliResult.stdout).not.toContain("Warning:");
+    expect(cliResult.stderr).toContain(`Warning: ${expectedWarning}`);
+  });
+
+  it("preserves explicit (providerId, model) pairs on unavailable providers across load, CLI write, global RPC save, and project scope while refusing newly entered unavailable pairs", async () => {
+    const liveLikeCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: false,
+        },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }],
+        pi: [{ id: "pi-fast" }],
+      },
+    };
+    const unavailablePair = { providerId: "acp-antigravity", model: "claude-sonnet-5-5" };
+    const seededGlobal = {
+      providerId: "pi",
+      model: "pi-fast",
+      fallback: unavailablePair,
+      presets: {
+        build: { providerId: "pi", model: "pi-fast", reasoningLevel: "medium" as const },
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: unavailablePair,
+        },
+      },
+    };
+    const seededProject = {
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: unavailablePair,
+        },
+      },
+    };
+
+    const { harness } = await load({}, undefined, liveLikeCatalog, {
+      worker: seededGlobal,
+      project_worker: { proj_1: seededProject },
+    });
+
+    // 1. On load, unavailable explicit pairs are kept exactly as stored at every level
+    // (never reassigned to claude-code) and a warning is logged.
+    expect(await harness.behavior.callRpc("get_worker_execution", null)).toEqual(seededGlobal);
+    expect(
+      await harness.behavior.callRpc("get_project_worker", { projectId: "proj_1" }),
+    ).toMatchObject({
+      own: seededProject,
+      effective: {
+        fallback: unavailablePair,
+        presets: { review: { fallback: unavailablePair } },
+      },
+    });
+    expect(
+      harness.inspection.logEntries.some(
+        (entry) =>
+          entry.level === "warn" &&
+          entry.message.includes('worker provider "acp-antigravity" is currently unavailable') &&
+          entry.message.includes("acp-antigravity/claude-sonnet-5-5"),
+      ),
+    ).toBe(true);
+
+    // 2. An unrelated CLI edit (`worker --preset build --reasoning high`) succeeds with a warning
+    // and keeps both the worker fallback and preset fallback unchanged.
+    const cliWrite = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "build",
+      "--reasoning",
+      "high",
+    ]);
+    expect(cliWrite.exitCode).toBe(0);
+    expect(cliWrite.stdout).not.toContain("Warning:");
+    expect(cliWrite.stderr).toContain('Warning: Provider "acp-antigravity" is currently unavailable');
+    expect(await harness.behavior.callRpc("get_worker_execution", null)).toEqual({
+      ...seededGlobal,
+      presets: {
+        ...seededGlobal.presets,
+        build: { providerId: "pi", model: "pi-fast", reasoningLevel: "high" },
+      },
+    });
+
+    // 3. A global RPC save (re-saving unchanged unavailable pairs) succeeds with warnings
+    // and keeps the stored unavailable pairs unchanged.
+    const rpcSave = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "pi",
+      model: "pi-fast",
+      reasoningLevel: "low",
+      fallback: unavailablePair,
+      presets: {
+        build: { providerId: "pi", model: "pi-fast", reasoningLevel: "high" },
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: unavailablePair,
+        },
+      },
+    })) as { fallback?: unknown; presets?: { review?: { fallback?: unknown } }; warnings?: string[] };
+    expect(rpcSave.fallback).toEqual(unavailablePair);
+    expect(rpcSave.presets?.review?.fallback).toEqual(unavailablePair);
+    expect(
+      rpcSave.warnings?.some((w) => w.includes('Provider "acp-antigravity" is currently unavailable')),
+    ).toBe(true);
+
+    // 4. A project-scope RPC save editing another preset keeps the project's unchanged unavailable pair.
+    const projectSave = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: {
+        presets: {
+          build: { reasoningLevel: "high" },
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: unavailablePair,
+          },
+        },
+      },
+    })) as { own?: { presets?: { review?: { fallback?: unknown } } }; warnings?: string[] };
+    expect(projectSave.own?.presets?.review?.fallback).toEqual(unavailablePair);
+    expect(
+      projectSave.warnings?.some((w) =>
+        w.includes('Provider "acp-antigravity" is currently unavailable'),
+      ),
+    ).toBe(true);
+
+    // 5. Newly entered pairs on an unavailable provider are still refused.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "acp-antigravity",
+        model: "claude-sonnet-5-5",
+      }),
+    ).rejects.toThrow(/Worker provider "acp-antigravity" is currently unavailable/);
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_2",
+        config: {
+          presets: {
+            research: {
+              providerId: "claude-code",
+              model: "claude-opus-5-5",
+              fallback: unavailablePair,
+            },
+          },
+        },
+      }),
+    ).rejects.toThrow(/Worker provider "acp-antigravity" is currently unavailable/);
+
+    // 6. Legacy mismatch on an AVAILABLE provider still moves to the first catalog owner with a warning.
+    const { harness: legacyHarness } = await load({}, undefined, liveLikeCatalog, {
+      worker: { providerId: "pi", model: "claude-opus-5-5" },
+    });
+    expect(await legacyHarness.behavior.callRpc("get_worker_execution", null)).toEqual({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+    });
+    expect(
+      legacyHarness.inspection.logEntries.some(
+        (entry) =>
+          entry.level === "warn" &&
+          entry.message.includes("worker provider pi does not serve claude-opus-5-5; using claude-code"),
+      ),
+    ).toBe(true);
+  });
+
+  it("retries on fallback when primary provider is unavailable and errors clearly without switching provider when fallback provider is unavailable", async () => {
+    const liveLikeCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: false,
+        },
+      ],
+      models: {
+        "claude-code": [
+          { id: "claude-sonnet-5-5" },
+          { id: "claude-haiku-4-5-20251001" },
+        ],
+        pi: [{ id: "pi-fast" }],
+      },
+    };
+
+    // Case 1: primary on unavailable provider fails spawn and retries on configured fallback.
+    const { harness: primaryOffline } = await load({}, undefined, liveLikeCatalog, {
+      worker: {
+        providerId: "acp-antigravity",
+        model: "claude-sonnet-5-5",
+        fallback: { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      },
+    });
+    await enable(primaryOffline);
+    spawned = [];
+    const primaryRetryOut = (await primaryOffline.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Retry after unavailable primary", waitForResult: true },
+      { threadId: THREAD, projectId: "proj_1" },
+    )) as string;
+    expect(primaryRetryOut).toContain("Re-delegated the same brief on `claude-haiku-4-5-20251001`");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+    });
+
+    // Case 2: primary fails and preset fallback is on an unavailable provider ->
+    // fails clearly naming the provider and NEVER spawns on another provider (e.g. claude-code).
+    const { harness: fallbackOffline } = await load({}, undefined, liveLikeCatalog, {
+      worker: {
+        providerId: "pi",
+        model: "pi-fast",
+        presets: {
+          review: {
+            providerId: "pi",
+            model: "pi-fast",
+            fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+          },
+        },
+      },
+    });
+    await enable(fallbackOffline);
+    spawned = [];
+    fallbackOffline.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      throw new Error("primary provider 503");
+    });
+    await expect(
+      fallbackOffline.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Review with unavailable fallback", preset: "review", waitForResult: true },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /Cannot retry on preset "review" fallback: provider "acp-antigravity" is currently unavailable/,
+    );
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ providerId: "pi", model: "pi-fast" });
+  });
+
+  it("strips reasoningLevel and serviceTier from preset fallbacks in set_worker_execution and set_project_worker RPCs", async () => {
+    const capCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+      ],
+      models: {
+        "claude-code": [
+          { id: "claude-opus-5-5" },
+          { id: "claude-haiku-4-5-20251001" },
+        ],
+      },
+    };
+    const { harness } = await load({}, undefined, capCatalog);
+
+    const globalSaved = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallback: {
+        providerId: "claude-code",
+        model: "claude-haiku-4-5-20251001",
+        reasoningLevel: "low",
+        serviceTier: "fast",
+      },
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high",
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+            reasoningLevel: "low",
+            serviceTier: "fast",
+            permissionMode: "accept-edits",
+          },
+        },
+      },
+    })) as {
+      fallback?: Record<string, unknown>;
+      presets?: { review?: { reasoningLevel?: string; fallback?: Record<string, unknown> } };
+    };
+
+    expect(globalSaved.presets?.review?.reasoningLevel).toBe("high");
+    expect(globalSaved.presets?.review?.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      permissionMode: "accept-edits",
+    });
+    expect(globalSaved.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      reasoningLevel: "low",
+      serviceTier: "fast",
+    });
+    expect(await harness.behavior.callRpc("get_worker_execution", null)).toMatchObject({
+      presets: {
+        review: {
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+            permissionMode: "accept-edits",
+          },
+        },
+      },
+    });
+
+    const projectSaved = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: {
+        presets: {
+          build: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            reasoningLevel: "medium",
+            fallback: {
+              providerId: "claude-code",
+              model: "claude-haiku-4-5-20251001",
+              reasoningLevel: "low",
+              serviceTier: "fast",
+              permissionMode: "auto",
+            },
+          },
+        },
+      },
+    })) as {
+      own?: { presets?: { build?: { fallback?: Record<string, unknown> } } };
+      effective?: { presets?: { build?: { fallback?: Record<string, unknown> } } };
+    };
+    expect(projectSaved.own?.presets?.build?.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      permissionMode: "auto",
+    });
+    expect(projectSaved.effective?.presets?.build?.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      permissionMode: "auto",
+    });
+  });
+
+  it("warns about unreadable catalog only when a fallback pair is new or changed before catalog load", async () => {
+    const { harness } = await load({}, undefined, { failLoad: true }, {
+      worker: {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: { providerId: "pi", model: "claude-haiku-4-5-20251001" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: { providerId: "pi", model: "claude-haiku-4-5-20251001" },
+          },
+        },
+      },
+    });
+
+    // Editing unrelated reasoning while keeping the stored fallbacks unchanged must NOT warn.
+    const unchangedResult = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "high",
+      fallback: { providerId: "pi", model: "claude-haiku-4-5-20251001" },
+    })) as { warnings?: string[] };
+    expect(
+      unchangedResult.warnings?.some((w) => w.includes("Could not read provider catalog")) ?? false,
+    ).toBe(false);
+
+    // Changing the worker fallback pair before catalog load DOES warn.
+    const changedResult = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "high",
+      fallback: { providerId: "pi", model: "pi-fast" },
+    })) as { warnings?: string[] };
+    expect(
+      changedResult.warnings?.some((w) =>
+        w.includes('Could not read provider catalog to verify worker fallback "pi/pi-fast"'),
+      ),
+    ).toBe(true);
+  });
+
+  it("refuses a call that pins providerId over an offline preset pre-spawn without retrying on fallback (p4 repro)", async () => {
+    const p4Catalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "offline",
+          available: false,
+        },
+      ],
+      models: {
+        pi: [{ id: "antigravity-acp/gemini-4-neon" }],
+        "claude-code": [
+          { id: "claude-opus-5-5" },
+          { id: "claude-sonnet-5-5" },
+        ],
+      },
+    };
+
+    // Case 1: kept offline preset {offline, y/m} + call providerId: "pi" -> fails closed pre-spawn, 0 spawns.
+    const { harness: offlinePreset } = await load({ workerModelPolicy: "flexible" }, undefined, p4Catalog, {
+      worker: {
+        providerId: "pi",
+        model: "antigravity-acp/gemini-4-neon",
+        fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+        presets: {
+          review: { providerId: "offline", model: "y/m" },
+        },
+      },
+    });
+    await enable(offlinePreset);
+    spawned = [];
+    await expect(
+      offlinePreset.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "x", preset: "review", providerId: "pi" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(/Unknown worker model "y\/m"/);
+    expect(spawned).toHaveLength(0);
+
+    // Without a call override, the same stored offline preset still fails spawn and retries on fallback.
+    const retryOut = (await offlinePreset.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "x", preset: "review" },
+      { threadId: THREAD, projectId: "proj_1" },
+    )) as string;
+    expect(retryOut).toContain("Re-delegated the same brief on `claude-opus-5-5`");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ providerId: "claude-code", model: "claude-opus-5-5" });
+
+    // Case 2: valid claude preset + call providerId: "pi" -> still fails closed pre-spawn, 0 spawns.
+    const { harness: validPreset } = await load({ workerModelPolicy: "flexible" }, undefined, p4Catalog, {
+      worker: {
+        providerId: "pi",
+        model: "antigravity-acp/gemini-4-neon",
+        fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+        presets: {
+          review: { providerId: "claude-code", model: "claude-sonnet-5-5" },
+        },
+      },
+    });
+    await enable(validPreset);
+    spawned = [];
+    await expect(
+      validPreset.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "x", preset: "review", providerId: "pi" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(/does not belong to the pinned provider/);
+    expect(spawned).toHaveLength(0);
+  });
+
+  it("reconciles cross-source merges to the model owner across delegation (p5 repro), fallback merge, and project/global merge", async () => {
+    const p5Catalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+      ],
+      models: {
+        pi: [
+          { id: "antigravity-acp/gemini-4-neon" },
+          { id: "anthropic/claude-sonnet-5-5" },
+        ],
+        "claude-code": [{ id: "claude-opus-5-5" }],
+      },
+    };
+
+    // 1. Delegation p5 repro: stored worker {gone, x/legacy} + per-call model "anthropic/claude-sonnet-5-5"
+    //    -> resolves to pi/anthropic/claude-sonnet-5-5 instead of staying on "gone" and falling back to opus.
+    const { harness: p5Harness } = await load({ workerModelPolicy: "flexible" }, undefined, p5Catalog, {
+      worker: {
+        providerId: "gone",
+        model: "x/legacy",
+        fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+      },
+    });
+    await enable(p5Harness);
+    spawned = [];
+    const p5Out = (await p5Harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "x", model: "anthropic/claude-sonnet-5-5" },
+      { threadId: THREAD, projectId: "proj_1" },
+    )) as string;
+    expect(p5Out).not.toContain("Re-delegated");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({
+      providerId: "pi",
+      model: "anthropic/claude-sonnet-5-5",
+    });
+
+    // 2. Fallback merge: stored worker {gone, x/legacy} + model-only fallback {model: "claude-opus-5-5"}
+    //    -> resolves fallback provider to claude-code instead of staying pinned to dead provider "gone".
+    const { harness: fbHarness } = await load({}, undefined, p5Catalog, {
+      worker: {
+        providerId: "gone",
+        model: "x/legacy",
+        fallback: { model: "claude-opus-5-5" },
+      },
+    });
+    await enable(fbHarness);
+    spawned = [];
+    const fbOut = (await fbHarness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "fallback over gone worker" },
+      { threadId: THREAD, projectId: "proj_1" },
+    )) as string;
+    expect(fbOut).toContain("Re-delegated the same brief on `claude-opus-5-5`");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+    });
+
+    // 3. Project/global merge: global {gone, x/legacy} + project model-only {model: "claude-opus-5-5"}
+    //    (and global fallback {gone, x/legacy} + project model-only fallback {model: "anthropic/claude-sonnet-5-5"})
+    //    -> effective resolves both to their model owners instead of staying pinned to "gone".
+    const { harness: projHarness } = await load({}, undefined, p5Catalog, {
+      worker: {
+        providerId: "gone",
+        model: "x/legacy",
+        fallback: { providerId: "gone", model: "x/legacy" },
+      },
+      project_worker: {
+        proj_1: {
+          model: "claude-opus-5-5",
+          fallback: { model: "anthropic/claude-sonnet-5-5" },
+        },
+      },
+    });
+    expect(
+      await projHarness.behavior.callRpc("get_project_worker", { projectId: "proj_1" }),
+    ).toMatchObject({
+      effective: {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: {
+          providerId: "pi",
+          model: "anthropic/claude-sonnet-5-5",
+        },
+      },
+    });
+    await enable(projHarness);
+    spawned = [];
+    await projHarness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "project model over global gone" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+    });
+  });
+
+  it("marks kept unavailable and unlisted pairs in worker and status CLI text and JSON without needing a save", async () => {
+    const readCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: false,
+        },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }],
+      },
+    };
+    const { harness } = await load({}, undefined, readCatalog, {
+      worker: {
+        providerId: "acp-antigravity",
+        model: "claude-sonnet-5-5",
+        fallback: { providerId: "gone", model: "x/legacy" },
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+          },
+        },
+      },
+    });
+    await enable(harness);
+
+    const expectedWarnings = [
+      'Warning: Provider "acp-antigravity" is currently unavailable (worker execution: "acp-antigravity/claude-sonnet-5-5").',
+      'Warning: Provider "gone" is not in the current catalog (worker fallback: "gone/x/legacy").',
+      'Warning: Provider "acp-antigravity" is currently unavailable (preset "review" fallback: "acp-antigravity/claude-sonnet-5-5").',
+    ].join("\n");
+
+    const workerText = await harness.behavior.runCli(["worker"]);
+    expect(workerText.exitCode).toBe(0);
+    expect(workerText.stdout).toContain(
+      "provider acp-antigravity (provider unavailable), model claude-sonnet-5-5",
+    );
+    expect(workerText.stdout).toContain(
+      "A failed worker is retried on: provider gone (provider not in catalog), model x/legacy",
+    );
+    expect(workerText.stdout).toContain(
+      "preset review: provider claude-code, model claude-opus-5-5, fallback provider acp-antigravity (provider unavailable), model claude-sonnet-5-5",
+    );
+    expect(workerText.stderr).toBe(expectedWarnings);
+
+    const workerJson = await harness.behavior.runCli(["worker", "--json"]);
+    expect(workerJson.exitCode).toBe(0);
+    const parsedWorker = JSON.parse(workerJson.stdout) as Record<string, unknown>;
+    // JSON stdout stays pure WorkerConfig (no warnings key mixed in); warnings go to stderr.
+    expect(parsedWorker).not.toHaveProperty("warnings");
+    expect(parsedWorker).toMatchObject({
+      providerId: "acp-antigravity",
+      model: "claude-sonnet-5-5",
+      fallback: { providerId: "gone", model: "x/legacy" },
+    });
+    expect(workerJson.stderr).toBe(expectedWarnings);
+
+    // Writing via `worker --json` also keeps stdout pure WorkerConfig and emits warnings on stderr.
+    const workerWriteJson = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--reasoning",
+      "high",
+      "--json",
+    ]);
+    expect(workerWriteJson.exitCode).toBe(0);
+    const parsedWorkerWrite = JSON.parse(workerWriteJson.stdout) as Record<string, unknown>;
+    expect(parsedWorkerWrite).not.toHaveProperty("warnings");
+    expect(workerWriteJson.stderr).toContain(
+      'Warning: Provider "acp-antigravity" is currently unavailable',
+    );
+
+    const statusText = await harness.behavior.runCli(["status", "--thread", THREAD]);
+    expect(statusText.exitCode).toBe(0);
+    expect(statusText.stdout).toContain(
+      "provider acp-antigravity (provider unavailable), model claude-sonnet-5-5",
+    );
+    expect(statusText.stdout).toContain(
+      "    A failed worker is retried on: provider gone (provider not in catalog), model x/legacy",
+    );
+    expect(statusText.stderr).toBe(expectedWarnings);
+
+    const statusJson = await harness.behavior.runCli(["status", "--thread", THREAD, "--json"]);
+    expect(statusJson.exitCode).toBe(0);
+    const parsedStatus = JSON.parse(statusJson.stdout) as Record<string, unknown>;
+    expect(parsedStatus).not.toHaveProperty("warnings");
+    expect(parsedStatus).toMatchObject({ enabled: true, delegations: [] });
+    expect(statusJson.stderr).toBe(expectedWarnings);
+
+    // scope --project text output indents "A failed worker is retried on:" under "workers run as:".
+    const scopeText = await harness.behavior.runCli(["scope", "--project", "proj_1"]);
+    expect(scopeText.exitCode).toBe(0);
+    expect(scopeText.stdout).toContain(
+      "  workers run as:      provider acp-antigravity (provider unavailable), model claude-sonnet-5-5\n    A failed worker is retried on: provider gone (provider not in catalog), model x/legacy",
+    );
+  });
+
+  it("includes the failed worker thread id when a fallback retry is refused after the primary ran and errored", async () => {
+    const retryRefusedCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: false,
+        },
+      ],
+      models: {
+        pi: [{ id: "pi-fast" }],
+      },
+    };
+    const { harness } = await load({}, undefined, retryRefusedCatalog, {
+      worker: {
+        providerId: "pi",
+        model: "pi-fast",
+        presets: {
+          review: {
+            providerId: "pi",
+            model: "pi-fast",
+            fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+          },
+        },
+      },
+    });
+    await enable(harness);
+    spawned = [];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: "th_failed_primary", parentThreadId: THREAD });
+    });
+    harness.inspection.sdk.stub("threads.wait", async () => {
+      throw new Error("will not reach idle by waiting alone");
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        projectId: "proj_1",
+        status: threadId === "th_failed_primary" ? "error" : "idle",
+      }),
+    );
+
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Primary runs then errors", preset: "review", waitForResult: true },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /Cannot retry on preset "review" fallback: provider "acp-antigravity" is currently unavailable.*th_failed_primary/,
+    );
+    expect(spawned).toHaveLength(1);
+    // The orchestrator can record a verdict for the failed primary thread using the id in the error.
+    await expect(
+      harness.behavior.callAgentTool(
+        REVIEW_TOOL,
+        {
+          workerThreadId: "th_failed_primary",
+          verdict: "rejected",
+          notes: "Primary errored and retry unavailable",
+        },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).resolves.toBeDefined();
+  });
+
+  it("strips reasoningLevel and serviceTier from preset fallbacks on load so hand-edited storage cannot override lane reasoning", async () => {
+    const capCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: false,
+        },
+      ],
+      models: {
+        "claude-code": [
+          { id: "claude-opus-5-5" },
+          { id: "claude-haiku-4-5-20251001" },
+        ],
+      },
+    };
+    const handEditedWorker = {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallback: {
+        providerId: "claude-code",
+        model: "claude-haiku-4-5-20251001",
+        reasoningLevel: "low" as const,
+        serviceTier: "fast" as const,
+      },
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          reasoningLevel: "high" as const,
+          fallback: {
+            providerId: "claude-code",
+            model: "claude-haiku-4-5-20251001",
+            reasoningLevel: "low" as const,
+            serviceTier: "fast" as const,
+            permissionMode: "accept-edits" as const,
+          },
+        },
+        research: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: {
+            providerId: "acp-antigravity",
+            model: "claude-sonnet-5-5",
+            reasoningLevel: "low" as const,
+            serviceTier: "fast" as const,
+          },
+        },
+      },
+    };
+    const { harness } = await load({}, undefined, capCatalog, {
+      worker: handEditedWorker,
+    });
+
+    const loaded = (await harness.behavior.callRpc("get_worker_execution", null)) as {
+      fallback?: Record<string, unknown>;
+      presets?: {
+        review?: { fallback?: Record<string, unknown> };
+        research?: { fallback?: Record<string, unknown> };
+      };
+    };
+    // Preset fallbacks strip reasoningLevel and serviceTier on load (both available and unavailable).
+    expect(loaded.presets?.review?.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      permissionMode: "accept-edits",
+    });
+    expect(loaded.presets?.research?.fallback).toEqual({
+      providerId: "acp-antigravity",
+      model: "claude-sonnet-5-5",
+    });
+    // Worker-level fallback keeps its own reasoningLevel and serviceTier.
+    expect(loaded.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      reasoningLevel: "low",
+      serviceTier: "fast",
+    });
+
+    // When the review preset retries on its fallback, the lane's high reasoning is preserved.
+    await enable(harness);
+    spawned = [];
+    let attempt = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      if (attempt++ === 0) throw new Error("primary 503");
+      return makeThreadResponse({ id: "th_retry", parentThreadId: THREAD });
+    });
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Review with lane reasoning", preset: "review" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(2);
+    expect(spawned[1]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      reasoningLevel: "high",
+      permissionMode: "accept-edits",
+    });
+    expect(spawned[1]).not.toHaveProperty("serviceTier");
+  });
+
+  it("names the failed worker on every retryOnFallback refusal (permission check, spawn error) and includes primary start-failure reason when primary never started (r7 H1)", async () => {
+    const capCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "offline",
+          available: false,
+        },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }],
+        pi: [{ id: "anthropic/claude-sonnet-5-5" }],
+      },
+    };
+
+    // 1. Repro /tmp/r7/a.ts case A: primary runs on claude-code with permissionMode auto,
+    // errors, and retryOnFallback refuses because pi does not support auto. Error must name unit_1.
+    const { harness } = await load(
+      { workerModelPolicy: "flexible" },
+      undefined,
+      capCatalog,
+      {
+        worker: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallback: { providerId: "pi", model: "anthropic/claude-sonnet-5-5" },
+        },
+      },
+    );
+    await enable(harness);
+    spawned = [];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: "unit_1", parentThreadId: THREAD });
+    });
+    harness.inspection.sdk.stub("threads.wait", async () => {
+      throw new Error("will not reach idle by waiting alone");
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        projectId: "proj_1",
+        status: threadId === "unit_1" ? "error" : "idle",
+      }),
+    );
+
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Primary runs then errors", permissionMode: "auto", waitForResult: true },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(worker fallback\)\. Supported permission modes for "pi": full\. Failed worker unit_1 was not superseded and still needs a verdict\./,
+    );
+    expect(spawned).toHaveLength(1);
+    await expect(
+      harness.behavior.callAgentTool(
+        REVIEW_TOOL,
+        { workerThreadId: "unit_1", verdict: "rejected", notes: "Retry permission refused" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).resolves.toBeDefined();
+
+    // 2. Retry spawn itself fails after primary ran and errored: error still names the failed worker.
+    let spawnCount = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      spawnCount += 1;
+      if (spawnCount === 1) return makeThreadResponse({ id: "unit_2", parentThreadId: THREAD });
+      throw new Error("fallback backend 503");
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        projectId: "proj_1",
+        status: threadId === "unit_2" ? "error" : "idle",
+      }),
+    );
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Primary errors then retry spawn throws", permissionMode: "full", waitForResult: true },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /fallback backend 503 Failed worker unit_2 was not superseded and still needs a verdict\./,
+    );
+
+    // 3. When the primary NEVER started (spawn failed) and retryOnFallback refuses,
+    // the error includes the primary's start-failure reason.
+    const { harness: neverStarted } = await load(
+      { workerModelPolicy: "flexible" },
+      undefined,
+      capCatalog,
+      {
+        worker: {
+          providerId: "offline",
+          model: "y/m",
+          fallback: { providerId: "pi", model: "anthropic/claude-sonnet-5-5" },
+        },
+      },
+    );
+    await enable(neverStarted);
+    await expect(
+      neverStarted.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Primary unavailable, fallback permission refused", permissionMode: "auto" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(worker fallback\).*Primary start failure: Worker could not start on `y\/m`: .*provider "offline" is currently unavailable/,
+    );
+  });
+
+  it("validates effective presets on save using the same worker -> project -> preset merge as delegation (r7 H2 / case F)", async () => {
+    const liveLikeCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "acp-antigravity",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-5-5" }],
+        pi: [
+          { id: "anthropic/claude-opus-5-5" },
+          { id: "anthropic/claude-sonnet-5-5" },
+          { id: "antigravity-acp/gemini-4-neon" },
+          { id: "antigravity-acp/gemini-4-carbon" },
+        ],
+        "acp-antigravity": [{ id: "claude-sonnet-5-5" }, { id: "gemini-4-neon" }],
+      },
+    };
+    const { harness } = await load(
+      { workerModelPolicy: "flexible" },
+      undefined,
+      liveLikeCatalog,
+      {
+        worker: {
+          providerId: "pi",
+          model: "anthropic/claude-opus-5-5",
+        },
+      },
+    );
+
+    // 1. Repro /tmp/r7/a.ts case F (RPC): worker pi/anthropic/claude-opus-5-5 +
+    // preset build { providerId: claude-code, permissionMode: auto } reconciles to pi
+    // because claude-code does not offer anthropic/claude-opus-5-5 -> save must refuse.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "anthropic/claude-opus-5-5",
+        presets: {
+          build: { providerId: "claude-code", permissionMode: "auto" },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(preset "build"\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // 2. Repro /tmp/r7/a.ts case F (CLI): `worker --preset research --provider claude-code --permission auto` must refuse.
+    const badCliPreset = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "research",
+      "--provider",
+      "claude-code",
+      "--permission",
+      "auto",
+    ]);
+    expect(badCliPreset.exitCode).toBe(1);
+    expect(`${badCliPreset.stdout}\n${badCliPreset.stderr}`).toMatch(
+      /Provider "pi" does not support permission mode "auto" \(preset "research"\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // 3. Project scope: provider-only preset or project worker override over global pi model must also refuse.
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          presets: {
+            build: { providerId: "claude-code", permissionMode: "auto" },
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(preset "build"\)\. Supported permission modes for "pi": full\./,
+    );
+    await expect(
+      harness.behavior.callRpc("set_project_worker", {
+        projectId: "proj_1",
+        config: {
+          providerId: "claude-code",
+          permissionMode: "auto",
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "pi" does not support permission mode "auto" \(worker execution\)\. Supported permission modes for "pi": full\./,
+    );
+
+    // 4. Live-like config (all pi with full/unset + pi fallbacks) still passes cleanly.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "antigravity-acp/gemini-4-neon",
+        reasoningLevel: "medium",
+        permissionMode: "full",
+        fallback: { providerId: "pi", model: "anthropic/claude-sonnet-5-5" },
+        presets: {
+          build: {
+            providerId: "pi",
+            model: "antigravity-acp/gemini-4-neon",
+            reasoningLevel: "medium",
+            fallback: { providerId: "pi", model: "anthropic/claude-sonnet-5-5" },
+          },
+          review: {
+            providerId: "pi",
+            model: "anthropic/claude-opus-5-5",
+            reasoningLevel: "high",
+            permissionMode: "full",
+            fallback: { providerId: "pi", model: "antigravity-acp/gemini-4-carbon" },
+          },
+          research: {
+            providerId: "pi",
+            model: "antigravity-acp/gemini-4-neon",
+            reasoningLevel: "low",
+          },
+        },
+      }),
+    ).resolves.toBeDefined();
+
+    // 5. Shared-model provider-only preset override where the named provider DOES offer the inherited model succeeds.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-sonnet-5-5",
+        presets: {
+          review: { providerId: "acp-antigravity", permissionMode: "accept-edits" },
+        },
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it("keeps scope --project --json and scope --global --json free of warnings on stdout and emits CLI warnings consistently on stderr (r8 H1 + S2 / E4)", async () => {
+    const offlineCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "offline",
+          available: false,
+        },
+      ],
+      models: {
+        pi: [{ id: "anthropic/claude-sonnet-5-5" }],
+      },
+    };
+    const { harness } = await load({}, undefined, offlineCatalog, {
+      worker: {
+        providerId: "offline",
+        model: "y/m",
+        fallback: { providerId: "pi", model: "anthropic/claude-sonnet-5-5" },
+      },
+      project_worker: {
+        proj_1: {
+          providerId: "offline",
+          model: "y/m",
+        },
+      },
+    });
+
+    // 1. E4 repro: `scope --project proj_1 --worker-model y/m --json` keeps pure base JSON on stdout and emits warning on stderr.
+    const scopeProjJson = await harness.behavior.runCli([
+      "scope",
+      "--project",
+      "proj_1",
+      "--worker-model",
+      "y/m",
+      "--json",
+    ]);
+    expect(scopeProjJson.exitCode).toBe(0);
+    const parsedScopeProj = JSON.parse(scopeProjJson.stdout) as Record<string, unknown>;
+    expect(Object.keys(parsedScopeProj).sort()).toEqual([
+      "contract",
+      "overridden",
+      "projectId",
+      "rules",
+      "values",
+      "worker",
+    ]);
+    expect(parsedScopeProj).not.toHaveProperty("warnings");
+    expect(scopeProjJson.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable; keeping stored worker execution "offline/y/m" without catalog verification.',
+    );
+
+    // 2. `scope --project proj_1` text read and text write both keep stdout clean of `Warning:` and emit warnings on stderr.
+    const scopeProjReadText = await harness.behavior.runCli(["scope", "--project", "proj_1"]);
+    expect(scopeProjReadText.exitCode).toBe(0);
+    expect(scopeProjReadText.stdout).not.toContain("Warning:");
+    expect(scopeProjReadText.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable (worker execution: "offline/y/m").',
+    );
+    const scopeProjWriteText = await harness.behavior.runCli([
+      "scope",
+      "--project",
+      "proj_1",
+      "--worker-model",
+      "y/m",
+    ]);
+    expect(scopeProjWriteText.exitCode).toBe(0);
+    expect(scopeProjWriteText.stdout).not.toContain("Warning:");
+    expect(scopeProjWriteText.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable; keeping stored worker execution "offline/y/m" without catalog verification.',
+    );
+
+    // 3. `scope --global --json` and `scope --global` text keep pure stdout and emit warnings on stderr.
+    const scopeGlobalJson = await harness.behavior.runCli(["scope", "--global", "--json"]);
+    expect(scopeGlobalJson.exitCode).toBe(0);
+    const parsedScopeGlobal = JSON.parse(scopeGlobalJson.stdout) as Record<string, unknown>;
+    expect(parsedScopeGlobal).not.toHaveProperty("warnings");
+    expect(scopeGlobalJson.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable (worker execution: "offline/y/m").',
+    );
+    const scopeGlobalText = await harness.behavior.runCli(["scope", "--global"]);
+    expect(scopeGlobalText.exitCode).toBe(0);
+    expect(scopeGlobalText.stdout).not.toContain("Warning:");
+    expect(scopeGlobalText.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable (worker execution: "offline/y/m").',
+    );
+
+    // 4. E4c/E4d: `worker` text read and `worker --reasoning high` text write both emit warnings on stderr (never stdout).
+    const workerRead = await harness.behavior.runCli(["worker"]);
+    expect(workerRead.exitCode).toBe(0);
+    expect(workerRead.stdout).not.toContain("Warning:");
+    expect(workerRead.stderr).toContain('Warning: Provider "offline" is currently unavailable');
+    const workerWrite = await harness.behavior.runCli(["worker", "--reasoning", "high"]);
+    expect(workerWrite.exitCode).toBe(0);
+    expect(workerWrite.stdout).not.toContain("Warning:");
+    expect(workerWrite.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable; keeping stored worker execution "offline/y/m" without catalog verification.',
+    );
+  });
+
+  it("skips save-time permissionMode capability checks with a warning for unchanged kept pairs on unavailable providers while failing closed on changed values (r8 S1 / E1-E3)", async () => {
+    const offlineCapCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "offline",
+          available: false,
+          capabilities: { permissionModes: ["accept-edits"] },
+        },
+      ],
+      models: {
+        pi: [
+          { id: "antigravity-acp/gemini-4-neon" },
+          { id: "anthropic/claude-sonnet-5-5" },
+        ],
+      },
+    };
+    const seededGlobal = {
+      providerId: "pi",
+      model: "antigravity-acp/gemini-4-neon",
+      presets: {
+        review: {
+          providerId: "offline",
+          model: "y/m",
+          permissionMode: "full" as const,
+        },
+      },
+    };
+    const { harness } = await load({}, undefined, offlineCapCatalog, {
+      worker: seededGlobal,
+    });
+
+    // E1: unchanged global re-save succeeds with a warning instead of failing on offline's capability list.
+    const globalResave = (await harness.behavior.callRpc(
+      "set_worker_execution",
+      seededGlobal,
+    )) as { presets?: { review?: unknown }; warnings?: string[] };
+    expect(globalResave.presets?.review).toEqual(seededGlobal.presets.review);
+    expect(
+      globalResave.warnings?.some((w) =>
+        w.includes(
+          'skipping permissionMode capability check for unchanged preset "review" "offline/y/m"',
+        ),
+      ),
+    ).toBe(true);
+
+    // E2: unrelated project save succeeds with a warning instead of being blocked by inherited offline preset.
+    const projectSave = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { reasoningLevel: "low" },
+    })) as { own?: { reasoningLevel?: string }; warnings?: string[] };
+    expect(projectSave.own?.reasoningLevel).toBe("low");
+    expect(
+      projectSave.warnings?.some((w) =>
+        w.includes(
+          'skipping permissionMode capability check for unchanged preset "review" "offline/y/m"',
+        ),
+      ),
+    ).toBe(true);
+
+    // E3: `scope --project proj_1 --worker-provider pi --worker-model ... --json` succeeds with pure stdout and stderr warning.
+    const scopeWrite = await harness.behavior.runCli([
+      "scope",
+      "--project",
+      "proj_1",
+      "--worker-provider",
+      "pi",
+      "--worker-model",
+      "anthropic/claude-sonnet-5-5",
+      "--json",
+    ]);
+    expect(scopeWrite.exitCode).toBe(0);
+    expect(JSON.parse(scopeWrite.stdout) as Record<string, unknown>).not.toHaveProperty("warnings");
+    expect(scopeWrite.stderr).toContain(
+      'Warning: Provider "offline" is currently unavailable; skipping permissionMode capability check for unchanged preset "review" "offline/y/m".',
+    );
+
+    // Fail-closed rule: changing permissionMode on the kept offline preset to another unsupported mode ("auto") is still refused!
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        ...seededGlobal,
+        presets: {
+          review: {
+            providerId: "offline",
+            model: "y/m",
+            permissionMode: "auto",
+          },
+        },
+      }),
+    ).rejects.toThrow(
+      /Provider "offline" does not support permission mode "auto" \(preset "review"\)\. Supported permission modes for "offline": accept-edits\./,
+    );
+  });
+
+  it("names the already-running retry worker and failed primary worker when the superseded-state write fails (r8 S3)", async () => {
+    const { bb, harness } = await load({}, undefined, CATALOG, {
+      worker: {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallback: { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      },
+    });
+    await enable(harness);
+
+    let spawnAttempt = 0;
+    harness.inspection.sdk.stub("threads.spawn", async () => {
+      spawnAttempt += 1;
+      return makeThreadResponse({
+        id: spawnAttempt === 1 ? "th_failed_primary" : "th_retry_live",
+        parentThreadId: THREAD,
+      });
+    });
+    harness.inspection.sdk.stub("threads.wait", async () => {
+      throw new Error("will not reach idle by waiting alone");
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        projectId: "proj_1",
+        status: threadId === "th_failed_primary" ? "error" : "idle",
+      }),
+    );
+
+    const realSet = bb.storage.kv.set.bind(bb.storage.kv);
+    vi.spyOn(bb.storage.kv, "set").mockImplementation(async (key: string, value: unknown) => {
+      if (key === "state" && JSON.stringify(value).includes("th_retry_live") && JSON.stringify(value).includes("supersededBy")) {
+        throw new Error("kv disk full");
+      }
+      return realSet(key, value);
+    });
+
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Primary errors then superseded write fails", waitForResult: true },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /kv disk full Retry worker th_retry_live is already running, but failed worker th_failed_primary could not be marked superseded and still needs a verdict\./,
+    );
+  });
+
+  it("merges inherited Global kept-pair warnings with project write warnings on scope --project stderr without duplicating kept slots (r9 S1)", async () => {
+    const mixedCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "offline",
+          available: false,
+        },
+      ],
+      models: {
+        pi: [{ id: "anthropic/claude-sonnet-5-5" }],
+      },
+    };
+    const { harness } = await load({}, undefined, mixedCatalog, {
+      worker: {
+        providerId: "pi",
+        model: "anthropic/claude-sonnet-5-5",
+        fallback: { providerId: "gone", model: "x/legacy" },
+        presets: {
+          review: { providerId: "offline", model: "y/m" },
+        },
+      },
+      project_worker: {
+        proj_kept: {
+          providerId: "offline",
+          model: "y/m",
+        },
+      },
+    });
+
+    // 1. Project write to an available provider still surfaces inherited Global kept pairs on stderr (matching a plain read).
+    const writeAvailable = await harness.behavior.runCli([
+      "scope",
+      "--project",
+      "proj_1",
+      "--worker-provider",
+      "pi",
+      "--worker-model",
+      "anthropic/claude-sonnet-5-5",
+      "--json",
+    ]);
+    expect(writeAvailable.exitCode).toBe(0);
+    expect(JSON.parse(writeAvailable.stdout) as Record<string, unknown>).not.toHaveProperty(
+      "warnings",
+    );
+    expect(writeAvailable.stderr).toBe(
+      [
+        'Warning: Provider "gone" is not in the current catalog (worker fallback: "gone/x/legacy").',
+        'Warning: Provider "offline" is currently unavailable (preset "review": "offline/y/m").',
+      ].join("\n"),
+    );
+
+    // 2. Project write keeping its own unavailable pair merges write + inherited read warnings without duplicating the kept slot.
+    const writeKept = await harness.behavior.runCli([
+      "scope",
+      "--project",
+      "proj_kept",
+      "--worker-model",
+      "y/m",
+      "--json",
+    ]);
+    expect(writeKept.exitCode).toBe(0);
+    const parsedKept = JSON.parse(writeKept.stdout) as { worker?: string };
+    expect(parsedKept).not.toHaveProperty("warnings");
+    expect(parsedKept.worker).toContain("provider offline (provider unavailable), model y/m");
+    expect(writeKept.stderr).toBe(
+      [
+        'Warning: Provider "offline" is currently unavailable; keeping stored worker execution "offline/y/m" without catalog verification.',
+        'Warning: Provider "gone" is not in the current catalog (worker fallback: "gone/x/legacy").',
+        'Warning: Provider "offline" is currently unavailable (preset "review": "offline/y/m").',
+      ].join("\n"),
+    );
   });
 });

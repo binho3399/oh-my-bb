@@ -70,12 +70,21 @@ its own mode. Restrictions:
 
 `--workspace` is required when the scope's worker workspace is `mixed`.
 `worker --clear` and `scope --project <id> --clear-worker` clear only the
-execution and retry target while keeping stored presets; `worker --clear-all`
-resets everything, presets included. Editing other fields also keeps presets.
-`worker` refuses conflicting flag combinations: `--clear-all` with any other
-flag; `--clear` with execution, fallback or preset flags; `--preset` with
-`--clear-preset`, `--fallback-*` or `--clear-fallback`; `--clear-preset` with
-execution or fallback flags; and `--clear-fallback` with `--fallback-*`.
+execution and worker-level retry target while keeping stored presets;
+`worker --clear-all` resets everything, presets included. Editing other fields
+also keeps presets (and editing a preset's execution keeps its fallback).
+`worker --preset <name>` applies execution or fallback flags
+(`--fallback-provider`, `--fallback-model`, `--fallback-permission`,
+`--clear-fallback`) to that preset instead of the worker configuration: the
+merged fallback (worker-level or per-preset) must include both
+`--fallback-provider` and `--fallback-model` — so a single `--fallback-*` flag
+may patch an existing fallback, while an incomplete patch when no fallback is
+stored fails with `invalid_fallback` — creating the preset if it does not exist
+yet, and `--preset <name> --clear-fallback` clears only that preset's fallback
+(removing a fallback-only preset cleanly). `worker` refuses conflicting flag combinations:
+`--clear-all` with any other flag; `--clear` with execution, fallback or preset
+flags; `--preset` with `--clear-preset`; `--clear-preset` with execution or
+fallback flags; and `--clear-fallback` with `--fallback-*`.
 Running turns receive a message when the mode changes. Session configuration is
 refreshed when the provider session is next constructed, but resuming may retain
 its original tool list.
@@ -288,15 +297,57 @@ to bring in; merging by hand counts as doing the work yourself.
 
 When the plugin has a retry target configured, it re-delegates a failed worker
 once on that provider and model before you hear about the failure, so do not
-re-run a failed unit by hand.
+re-run a failed unit by hand. A delegation naming a `preset` retries on that
+preset's own fallback when configured, and otherwise on the worker-level
+fallback; the retry keeps the lane's reasoning level and permission mode unless
+the fallback overrides them. In project scope, a project preset replaces the
+global preset of the same kind (including its fallback, with no field-wise
+inheritance), so a project preset without its own fallback retries on the
+effective worker-level fallback rather than the global preset's fallback. When
+any stored preset defines its own fallback, the contract adds a sentence noting
+that saved kinds with their own fallback retry on it.
 
 Valid ids come from `bb provider list` and `bb provider models <provider>`, both
 read-only. A model the catalog does not offer is refused with the available ids
 named, so pass a model you have seen there rather than guessing. A
 `permissionMode` that the selected provider does not support is also refused on
 config writes, delegations and fallback retries with an error naming the preset
-or context and the provider's supported modes (when capabilities cannot be read,
-the call proceeds with a warning).
+or context and the provider's supported modes — validating every effective
+preset after merging project overrides over Global, rejecting merged fallbacks
+whose `model` does not belong to `providerId` once the catalog is known, and
+validating a preset fallback's effective retry permission
+(`fallback.permissionMode`, else preset `permissionMode`, else worker
+`permissionMode`) and a worker-level fallback's effective retry permission
+(`fallback.permissionMode`, else worker `permissionMode`, plus each preset
+without its own fallback using `workerFallback.permissionMode`, else preset
+`permissionMode`, else worker `permissionMode`) against the fallback provider's
+supported modes. Warnings are logged, returned in RPC `warnings`, and printed
+as `Warning:` lines on `stderr` by the CLI (for both reads and writes, in both
+text and `--json` modes) in non-blocking cases: when the provider catalog
+cannot be read while saving a new or changed fallback (skipping
+model-to-provider verification), when an unrelated write keeps an unchanged
+stored `(providerId, model)` pair whose provider is currently unavailable or
+unlisted (also skipping the capability check when its effective
+`permissionMode` is unchanged, while newly entered or changed values remain
+fail-closed), and when provider capabilities cannot be read or a provider
+reports no supported `permissionModes` (skipping `permissionMode`
+verification). Preset fallbacks store only `providerId`, `model`, and optional
+`permissionMode` both on load and across all write paths (RPC, CLI, and
+Settings), stripping `reasoningLevel` and `serviceTier` so retries keep the
+lane's reasoning. Kept stored pairs whose provider is unavailable or unlisted
+are flagged in `worker`, `status`, and `scope` output (`(provider unavailable)`
+/ `(provider not in catalog)` inline in text output and in the `worker`
+description string of `scope --json`, plus `Warning:` lines on `stderr`,
+keeping `worker --json`, `status --json`, and `scope --json` pure base JSON
+on `stdout`). When a delegation call overrides
+`provider`/`providerId` or `model`, invalid or incompatible primaries are
+refused before spawn rather than retrying on the fallback; whenever a fallback
+retry is refused or fails (unavailable fallback provider, unsupported fallback
+permission mode, retry spawn error, or superseded-state write failure), the
+error includes the failed worker's thread ID when one ran (so you can still
+record a verdict), plus the running retry worker's thread ID if the retry
+already spawned before the superseded-state write failed, or the primary's
+start-failure reason when the primary never started.
 
 Two caps can refuse a delegation: workers running at once, and workers per turn.
 The refusal names the cap, and it is not a provider failure, so re-delegating

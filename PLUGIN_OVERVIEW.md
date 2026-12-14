@@ -8,7 +8,7 @@ Toggle orchestrator mode for the active thread from the composer icon or the **O
 
 ## Delegation and review
 
-Enabled sessions receive a delegation contract plus the `orchestrator_delegate` and `orchestrator_review` tools. Give each worker a self-contained brief, run independent units in parallel, choose `shared` or `worktree` execution, and pin a provider, model, reasoning level, or preset per unit or per project scope. A configured fallback retries a failed worker once on another provider and model. Every worker whose result you use requires a verdict via `orchestrator_review`, and `verify: true` spawns an independent check unit that reports pass or fail.
+Enabled sessions receive a delegation contract plus the `orchestrator_delegate` and `orchestrator_review` tools. Give each worker a self-contained brief, run independent units in parallel, choose `shared` or `worktree` execution, and pin a provider, model, reasoning level, or preset per unit or per project scope. A configured fallback (worker-level or per-preset) retries a failed worker once on another provider and model. Every worker whose result you use requires a verdict via `orchestrator_review`, and `verify: true` spawns an independent check unit that reports pass or fail.
 
 ## Enforcement and limits
 

@@ -8,6 +8,127 @@ All notable changes to **oh-my-bb** are documented here. The format follows
 [MacHatter1/bb-plugin-orchestrator-mode](https://github.com/MacHatter1/bb-plugin-orchestrator-mode)
 v0.1.4 (MIT License). Upstream release history is preserved below.
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- Per-preset (per-lane) worker fallback (`presets.<name>.fallback`): each saved
+  preset (`build`, `review`, `research`) can configure its own fallback target.
+  A failed delegation naming a preset retries once on that preset's fallback
+  when configured, otherwise on the worker-level fallback, keeping the lane's
+  reasoning level and permission mode unless the fallback sets them.
+- `worker` CLI support for per-preset fallbacks:
+  `bb orchestrator-mode worker --preset <name> --fallback-provider <id> --fallback-model <id> [--fallback-permission <mode>]`
+  sets or patches a preset's fallback (creating the preset if missing; the
+  merged fallback must include both provider and model, so a single
+  `--fallback-*` flag can patch an existing fallback while an incomplete patch
+  with no stored fallback fails with `invalid_fallback`), and
+  `--preset <name> --clear-fallback` clears only that preset's fallback
+  (removing a fallback-only preset cleanly). `worker`, `status`, and
+  `scope --project` text output now show worker-level and per-preset fallbacks,
+  and `worker --json` includes `presets.<name>.fallback`.
+- Settings UI per-preset **Fallback** control under **Presets** showing
+  inherited (`Uses worker fallback (...)` or `Inherited from Global`), set
+  (catalog-backed provider/model selects with no reasoning or tier controls,
+  storing only `providerId`, `model`, and optional `permissionMode` — matching
+  the RPC and CLI write paths — alongside a
+  `Retries keep this lane's reasoning (<reasoning>)` hint and a
+  capability-aware permission select), fallback-only preset hint, and **Clear**
+  states without altering preset execution, other presets, or top-level worker
+  settings.
+- Contract sentence in `workerBudget` when any stored kind defines its own
+  fallback (`Saved kinds with their own fallback retry on it instead.` or
+  `Saved kinds with their own fallback retry once on it.`).
+
+### Changed
+
+- Because project-scope presets replace the Global preset of the same kind as a
+  whole, per-preset fallbacks follow the same rule (no field-wise fallback
+  inheritance): a project preset without its own fallback retries on the
+  effective worker-level fallback rather than the Global preset's fallback.
+- Saving a fallback (at global or project scope, validating every effective
+  preset after merging with Global) now checks that the merged fallback's
+  `model` belongs to its `providerId` once the catalog is known and validates
+  its effective retry permission against the fallback provider's supported
+  permission modes, rejecting unsupported modes:
+  - preset fallback: `fallback.permissionMode`, else preset `permissionMode`,
+    else worker `permissionMode`;
+  - worker-level fallback: `fallback.permissionMode`, else worker
+    `permissionMode` (and for each preset without its own fallback,
+    `workerFallback.permissionMode`, else preset `permissionMode`, else worker
+    `permissionMode`).
+  Warnings are logged, returned in the RPC response (`warnings`), and printed
+  as `Warning:` lines on `stderr` by the CLI (for both reads and writes, in
+  both text and `--json` modes) in non-blocking cases: when the provider
+  catalog cannot be read while saving a new or changed fallback (skipping
+  model-to-provider verification; unchanged fallbacks no longer emit a
+  redundant warning before catalog load), when an unrelated save re-saves an
+  unchanged stored `(providerId, model)` pair whose provider is currently
+  unavailable or unlisted (also skipping the capability check when its
+  effective `permissionMode` is unchanged, while newly entered or changed
+  values remain fail-closed), and when provider capabilities cannot be read or
+  a provider reports no supported `permissionModes` (skipping `permissionMode`
+  verification).
+- Multi-provider shared model IDs and explicit `(providerId, model)` pair
+  preservation:
+  - When multiple available providers serve the same model ID, explicit
+    `(providerId, model)` pairs offered by the named provider are preserved
+    across load, save, validation, delegation, and fallback retries instead of
+    being rewritten to the first catalog owner. Model-only entries still
+    resolve to the first catalog owner, and legacy mismatches (an available
+    provider that does not serve the named model) resolve to the first catalog
+    owner with a logged warning.
+  - When a stored record names both `providerId` and `model` in the same
+    record and that provider is currently unavailable (`available: false`) or
+    not listed in the catalog, the stored pair is kept exactly as stored with
+    a warning at every level (worker, worker fallback, preset, preset
+    fallback, and project scope) rather than dropped or reassigned to another
+    provider. Read surfaces mark kept unavailable pairs immediately without
+    needing a save: `worker`, `status`, and `scope` CLI text output — and the
+    `worker` description string inside `scope --json` — appends
+    `(provider unavailable)` / `(provider not in catalog)`, all CLI `Warning:`
+    lines (reads and writes, text and `--json`) are emitted on `stderr` so
+    `worker --json`, `status --json`, and `scope --json` preserve their pure
+    base JSON shapes on `stdout`, and Settings renders the same inline
+    marker. Cross-source merges (per-call `model` overrides, model-only
+    fallbacks over an unavailable primary, and project/global merges where
+    `providerId` and `model` come from different layers) keep any provider
+    that offers the model and fall back to the model's first catalog owner
+    only when the named provider does not offer it (including when the
+    inherited provider is unavailable), instead of staying pinned to a dead
+    provider. Save-time preset validation uses the same
+    `effectivePrimaryExecution` layer merge as delegation so effective
+    provider/permission mismatches are refused on save. Unrelated edits that
+    re-save an unchanged stored unavailable pair are allowed with a warning,
+    while newly entered pairs on an unavailable or unlisted provider remain
+    refused once the catalog is loaded. At use time, whenever a delegation
+    call names a provider or model, the resulting primary is validated
+    pre-spawn and fails closed without retrying on the fallback; an
+    un-overridden stored primary on an unavailable provider fails the spawn
+    and retries on the fallback, and any refusal or failure inside
+    `retryOnFallback` (unavailable fallback provider, unsupported fallback
+    permission mode, failed retry spawn, or failed superseded-state write)
+    includes the failed primary worker's thread ID when one ran (so a verdict
+    can still be recorded), plus the running retry worker's thread ID when the
+    retry already spawned before the superseded-state write failed, or the
+    primary's start-failure reason when the primary never started.
+- Preset fallbacks (`presets.<name>.fallback`) strip `reasoningLevel` and
+  `serviceTier` both on load (sanitization of stored records) and across all
+  write paths (`set_worker_execution` and `set_project_worker` RPCs, CLI, and
+  Settings) so retries always keep the lane's reasoning.
+- Known limitation (unchanged from base): when a `waitForResult: false`
+  delegation's primary spawn fails and retries immediately on the fallback,
+  `retryOnFallback` still waits for the retry worker to settle rather than
+  returning immediately.
+- `bb orchestrator-mode worker --preset <name>` now accepts `--fallback-*` and
+  `--clear-fallback` flags (while continuing to refuse `--clear-fallback`
+  combined with `--fallback-*`, as well as conflicts with `--clear-preset`,
+  `--clear`, and `--clear-all`), and a lone `--fallback-permission` without a
+  stored worker-level fallback now fails with `invalid_fallback` instead of
+  being silently ignored.
+
 ## [0.1.0] - 2026-12-13
 
 Initial `oh-my-bb` release, forked from `bb-plugin-orchestrator-mode` v0.1.4

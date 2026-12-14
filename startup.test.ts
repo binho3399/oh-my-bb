@@ -210,7 +210,14 @@ describe("startup readiness", () => {
       await plugin(host.bb);
       expect(await getWorker(host)).toEqual(config);
       await host.harness.behavior.runService("worker-catalog").done;
-      expect(await getWorker(host)).toEqual({});
+      // Explicit (providerId, model) pairs on unlisted providers are preserved
+      // as stored, while model-only retired entries are dropped and new writes
+      // naming unavailable/unlisted providers are still refused.
+      expect(await getWorker(host)).toEqual({
+        ...mismatched,
+        fallback: pin,
+        presets: { build: mismatched },
+      });
       await expect(host.harness.behavior.callRpc("set_worker_execution", pin)).rejects.toThrow(/Unknown worker provider/);
     } finally { await host.harness.lifecycle.dispose(); }
   });

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-oh-my-bb",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Keep a BB thread planning and reviewing while child workers execute every edit and command, stopping drift back to direct work.",
   "license": "MIT",

@@ -11,17 +11,23 @@ import {
   INSTRUCTION_LIMIT,
   CONTRACT_PRESETS,
   ORCHESTRATOR_SUBAGENT_POLICIES,
+  WORKER_EXECUTION_FIELDS,
   WORKER_MODEL_POLICIES,
   buildInstructions,
   buildNudge,
   classifyRow,
+  cleanPresets,
   defaultAppliesTo,
+  executionFields,
+  fallbackFor,
   isEnforcementLevel,
+  isNonEmptyExecution,
   isReadOnlyCommand,
   readMirror,
   writeMirror,
   type ContractPresetId,
   type EnforcementLevel,
+  type WorkerConfig,
 } from "./shared";
 
 /** A minimal timeline work row, plus the id the classifier dedupes on. */
@@ -43,6 +49,117 @@ describe("enforcement levels", () => {
 
   it("defaults to guard", () => {
     expect(DEFAULT_ENFORCEMENT).toBe("guard");
+  });
+});
+
+describe("worker fallback resolution", () => {
+  const workerFallback = { providerId: "claude-code", model: "claude-opus-5-5" };
+  const buildFallback = { providerId: "claude-code", model: "claude-sonnet-5-5" };
+
+  it("prefers a preset's own fallback over the worker-level fallback", () => {
+    const config: WorkerConfig = {
+      fallback: workerFallback,
+      presets: {
+        build: { model: "command-code/deepseek-v4.1-flash-fast", fallback: buildFallback },
+      },
+    };
+    expect(fallbackFor(config, "build")).toEqual(buildFallback);
+  });
+
+  it("uses the worker-level fallback when the preset has none", () => {
+    const config: WorkerConfig = {
+      fallback: workerFallback,
+      presets: {
+        review: { model: "claude-opus-5-5" },
+      },
+    };
+    expect(fallbackFor(config, "review")).toEqual(workerFallback);
+    expect(fallbackFor(config, "research")).toEqual(workerFallback);
+  });
+
+  it("returns undefined when neither the preset nor the worker sets a fallback", () => {
+    const config: WorkerConfig = {
+      model: "command-code/deepseek-v4.1-flash-fast",
+      presets: { build: { reasoningLevel: "high" } },
+    };
+    expect(fallbackFor(config, "build")).toBeUndefined();
+    expect(fallbackFor(config, "review")).toBeUndefined();
+    expect(fallbackFor({}, "build")).toBeUndefined();
+  });
+
+  it("treats an empty fallback object as unset", () => {
+    const presetEmpty: WorkerConfig = {
+      fallback: workerFallback,
+      presets: {
+        build: { fallback: {} },
+        review: { fallback: { model: undefined, providerId: undefined } },
+      },
+    };
+    expect(fallbackFor(presetEmpty, "build")).toEqual(workerFallback);
+    expect(fallbackFor(presetEmpty, "review")).toEqual(workerFallback);
+
+    const bothEmpty: WorkerConfig = {
+      fallback: {},
+      presets: { build: { fallback: {} } },
+    };
+    expect(fallbackFor(bothEmpty, "build")).toBeUndefined();
+    expect(fallbackFor(bothEmpty, undefined)).toBeUndefined();
+  });
+
+  it("handles an undefined preset or undefined config", () => {
+    const withBoth: WorkerConfig = {
+      fallback: workerFallback,
+      presets: { build: { fallback: buildFallback } },
+    };
+    const presetOnly: WorkerConfig = {
+      presets: { build: { fallback: buildFallback } },
+    };
+    expect(fallbackFor(undefined, "build")).toBeUndefined();
+    expect(fallbackFor(undefined, undefined)).toBeUndefined();
+    expect(fallbackFor(withBoth, undefined)).toEqual(workerFallback);
+    expect(fallbackFor(presetOnly, undefined)).toBeUndefined();
+  });
+
+  it("extracts and tests execution fields using WORKER_EXECUTION_FIELDS", () => {
+    expect(WORKER_EXECUTION_FIELDS).toEqual([
+      "providerId",
+      "model",
+      "reasoningLevel",
+      "serviceTier",
+      "permissionMode",
+    ]);
+    const withNested: WorkerConfig = {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: undefined,
+      fallback: workerFallback,
+      presets: { build: { fallback: buildFallback } },
+    };
+    expect(executionFields(withNested)).toEqual({
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+    });
+    expect(isNonEmptyExecution(withNested)).toBe(true);
+    expect(isNonEmptyExecution({ fallback: workerFallback } as WorkerConfig)).toBe(false);
+    expect(isNonEmptyExecution({})).toBe(false);
+    expect(isNonEmptyExecution({ model: undefined })).toBe(false);
+    expect(isNonEmptyExecution(null)).toBe(false);
+    expect(isNonEmptyExecution(undefined)).toBe(false);
+  });
+
+  it("cleans presets by dropping empty fallbacks, empty entries, and unknown preset names", () => {
+    const raw = {
+      build: { providerId: "claude-code", model: "claude-opus-5-5", fallback: {} },
+      review: { fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" } },
+      research: { fallback: {} },
+      unknown: { providerId: "claude-code", model: "claude-opus-5-5" },
+    } as unknown as WorkerConfig["presets"];
+    expect(cleanPresets(raw)).toEqual({
+      build: { providerId: "claude-code", model: "claude-opus-5-5" },
+      review: { fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" } },
+    });
+    expect(cleanPresets({ build: { fallback: {} } })).toBeUndefined();
+    expect(cleanPresets(undefined)).toBeUndefined();
   });
 });
 
@@ -814,7 +931,10 @@ describe("the contract", () => {
             permissionMode: "accept-edits",
             fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
             presets: {
-              build: { model: "command-code/deepseek-v4.1-flash-fast" },
+              build: {
+                model: "command-code/deepseek-v4.1-flash-fast",
+                fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" },
+              },
               review: { model: "claude-opus-5-5" },
               research: { reasoningLevel: "high" },
             },
@@ -893,6 +1013,64 @@ describe("the contract", () => {
     const without = buildInstructions({ enforcement: "guard", allowReadCommands: true, preset: "review-heavy" });
     expect(without).not.toContain("Saved worker kinds");
     expect(without).not.toContain("`preset`");
+  });
+
+  it("mentions per-kind fallbacks only when a stored kind defines one", () => {
+    const withBoth = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+        presets: {
+          build: {
+            model: "command-code/deepseek-v4.1-flash-fast",
+            fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" },
+          },
+        },
+      },
+    });
+    expect(withBoth).toContain("A failed worker is retried once on `claude-opus-5-5` first.");
+    expect(withBoth).toContain("Saved kinds with their own fallback retry on it instead.");
+
+    const presetFallbackOnly = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        presets: {
+          review: {
+            model: "claude-opus-5-5",
+            fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" },
+          },
+        },
+      },
+    });
+    expect(presetFallbackOnly).not.toContain("A failed worker is retried once");
+    expect(presetFallbackOnly).toContain("Saved kinds with their own fallback retry once on it.");
+
+    const workerFallbackOnly = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+        presets: {
+          build: { model: "command-code/deepseek-v4.1-flash-fast", fallback: {} },
+          research: { reasoningLevel: "high" },
+        },
+      },
+    });
+    expect(workerFallbackOnly).toContain("A failed worker is retried once on `claude-opus-5-5` first.");
+    expect(workerFallbackOnly).not.toContain("Saved kinds with their own fallback");
+
+    const emptyFallbacks = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        fallback: {},
+        presets: { build: { fallback: {} } },
+      },
+    });
+    expect(emptyFallbacks).not.toContain("retried once");
+    expect(emptyFallbacks).not.toContain("Saved kinds with their own fallback");
   });
 
   it("names the delegation tool and forbids editing files", () => {

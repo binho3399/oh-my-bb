@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { loadPluginApp, renderSlot, type RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { EnforcementLevel, Violation, WorkerConfig } from "./shared";
 
@@ -717,6 +718,10 @@ describe("the settings section", () => {
         capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
       },
     ],
+    modelsByProvider?: Record<
+      string,
+      { id: string; name: string; isDefault: boolean; defaultReasoningEffort: string }[]
+    >,
   ) {
     return {
       projects: {
@@ -729,7 +734,11 @@ describe("the settings section", () => {
         models: async (input?: { providerId?: string }) =>
           input?.providerId === undefined
             ? { providers, permissionCeiling }
-            : { models: [{ id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" }] },
+            : {
+                models: modelsByProvider?.[input.providerId] ?? [
+                  { id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" },
+                ],
+              },
       },
     };
   }
@@ -1509,5 +1518,718 @@ describe("the settings section", () => {
     expect(text).not.toContain("One budget covers both gates");
     expect(text).toContain("separate counters for violations");
     expect(text).toContain("reviews");
+  });
+
+  it("shows the worker fallback as inherited when a preset has no fallback, or None when no worker fallback is set", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "model-a",
+      fallback: { providerId: "pi", model: "fallback-model" },
+      presets: {
+        review: { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+      },
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    expect(
+      within(reviewFallbackGroup).getByTestId("worker-preset-review-fallback-inherited").textContent,
+    ).toContain("pi / fallback-model");
+
+    // Removing the worker-level fallback updates the inherited display to None.
+    await click(query.getByRole("button", { name: "Report" }));
+    expect(
+      within(reviewFallbackGroup).getByTestId("worker-preset-review-fallback-inherited").textContent,
+    ).toContain("None");
+  });
+
+  it("saves a preset fallback in own only in project scope without copying global settings", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-exec",
+      permissionMode: "full",
+      fallback: { providerId: "command-code", model: "global-fb" },
+      presets: {
+        build: { providerId: "command-code", model: "global-build", permissionMode: "full" },
+      },
+    });
+    rpc.projectWorker.proj_alpha = {
+      presets: {
+        review: { providerId: "command-code", model: "review-a", permissionMode: "accept-edits" },
+      },
+    };
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    // Without a preset fallback, Review shows the inherited global worker fallback.
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    expect(
+      within(reviewFallbackGroup).getByTestId("worker-preset-review-fallback-inherited").textContent,
+    ).toContain("command-code / global-fb");
+
+    // Setting Review's fallback saves presets.review.fallback in own only.
+    await click(within(reviewFallbackGroup).getByRole("button", { name: "Set fallback for review" }));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: {
+        presets: {
+          review: {
+            providerId: "command-code",
+            model: "review-a",
+            permissionMode: "accept-edits",
+            fallback: {
+              providerId: "command-code",
+              model: "model-a",
+              permissionMode: "accept-edits",
+            },
+          },
+        },
+      },
+    });
+    // Inherited global execution, worker fallback, and Build preset remain untouched.
+    expect(query.getByTestId("worker-execution-inherited")).toBeTruthy();
+    expect(query.getByTestId("worker-fallback-inherited")).toBeTruthy();
+    expect(query.getByTestId("worker-preset-build-inherited")).toBeTruthy();
+  });
+
+  it("clears only the preset fallback while keeping preset execution, other presets, worker fallback, and top-level execution, and removes it when the preset is removed", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      permissionMode: "full",
+      fallback: { providerId: "command-code", model: "worker-fb", permissionMode: "auto" },
+      presets: {
+        build: { providerId: "command-code", model: "build-model", permissionMode: "full" },
+        review: {
+          providerId: "command-code",
+          model: "review-model",
+          permissionMode: "accept-edits",
+          fallback: { providerId: "pi", model: "review-fb", permissionMode: "full" },
+        },
+      },
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    // Clearing Review's fallback removes only presets.review.fallback.
+    await click(query.getByRole("button", { name: "Clear fallback for review" }));
+    expect(lastWrite(rpc)).toEqual({
+      providerId: "command-code",
+      model: "top-model",
+      permissionMode: "full",
+      fallback: { providerId: "command-code", model: "worker-fb", permissionMode: "auto" },
+      presets: {
+        build: { providerId: "command-code", model: "build-model", permissionMode: "full" },
+        review: {
+          providerId: "command-code",
+          model: "review-model",
+          permissionMode: "accept-edits",
+        },
+      },
+    });
+    expect(
+      query.getByTestId("worker-preset-review-fallback-inherited").textContent,
+    ).toContain("command-code / worker-fb");
+
+    // Re-setting Review's fallback and then removing Review via Default drops both the preset and its fallback.
+    await click(query.getByRole("button", { name: "Set fallback for review" }));
+    expect(lastWrite(rpc)?.presets?.review?.fallback).toEqual({
+      providerId: "command-code",
+      model: "model-a",
+      permissionMode: "accept-edits",
+    });
+
+    const reviewRow = query.getByText("Review").closest("div")!;
+    await click(within(reviewRow).getByRole("button", { name: "Default" }));
+    expect(lastWrite(rpc)?.presets?.review).toBeUndefined();
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-model",
+      permissionMode: "full",
+    });
+    expect(query.queryByRole("group", { name: "Fallback for review" })).toBeNull();
+  });
+
+  it("keeps a preset's fallback when editing the preset model, permission, or top-level execution", async () => {
+    const presetFallback = { providerId: "pi", model: "review-fb", permissionMode: "full" as const };
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "review-a",
+          permissionMode: "accept-edits",
+          fallback: presetFallback,
+        },
+      },
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    // 1. Editing the preset's model keeps its fallback.
+    const reviewRow = query.getByText("Review").closest("div")!;
+    const reviewPicker = within(reviewRow).getByTestId("bb-provider-model-picker");
+    await act(async () => {
+      fireEvent.change(within(reviewPicker).getByLabelText("Model"), { target: { value: "review-b" } });
+    });
+    await click(within(reviewPicker).getByRole("button", { name: "Apply execution selection" }));
+    expect(lastWrite(rpc)?.presets?.review).toMatchObject({
+      providerId: "command-code",
+      model: "review-b",
+      permissionMode: "accept-edits",
+      fallback: presetFallback,
+    });
+
+    // 2. Editing the preset's permission keeps its fallback.
+    const reviewPerm = within(reviewRow).getByLabelText("Permission mode") as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(reviewPerm, { target: { value: "auto" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.review).toMatchObject({
+      providerId: "command-code",
+      model: "review-b",
+      permissionMode: "auto",
+      fallback: presetFallback,
+    });
+
+    // 3. Clearing the top-level execution keeps the preset and its fallback.
+    await click(query.getByRole("button", { name: "Inherit" }));
+    expect(lastWrite(rpc)).toEqual({
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "review-b",
+          reasoningLevel: "medium",
+          permissionMode: "auto",
+          fallback: presetFallback,
+        },
+      },
+    });
+  });
+
+  it("limits preset fallback permission options to the chosen provider's supported modes, warns on unsupported values, and clamps on provider change", async () => {
+    const multiSdk = makeSettingsSdk("full", [
+      {
+        id: "command-code",
+        name: "Command Code",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+      },
+      {
+        id: "pi",
+        name: "Pi",
+        available: true,
+        capabilities: { permissionModes: ["full"] },
+      },
+    ]);
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "review-a",
+          permissionMode: "accept-edits",
+          fallback: { providerId: "pi", model: "pi-model", permissionMode: "accept-edits" },
+        },
+      },
+    });
+    const slot = mountSettings(rpc, multiSdk);
+    await flush();
+    const query = within(slot.container);
+
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    const fallbackPerm = within(reviewFallbackGroup).getByLabelText(
+      "Fallback permission mode for review",
+    ) as HTMLSelectElement;
+
+    // Unsupported stored permission on full-only provider pi warns and only offers Inherit + full (plus disabled unsupported value).
+    expect(fallbackPerm.value).toBe("accept-edits");
+    expect(Array.from(fallbackPerm.options, (option) => option.value)).toEqual([
+      "",
+      "accept-edits",
+      "full",
+    ]);
+    expect(fallbackPerm.options[1]?.disabled).toBe(true);
+    expect(
+      within(reviewFallbackGroup).getByTestId("permission-unsupported-warning").textContent,
+    ).toContain("not supported by pi; delegations will fail");
+
+    // Switching to full clears the warning and removes the unsupported option.
+    await act(async () => {
+      fireEvent.change(fallbackPerm, { target: { value: "full" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.review?.fallback?.permissionMode).toBe("full");
+    expect(within(reviewFallbackGroup).queryByTestId("permission-unsupported-warning")).toBeNull();
+    expect(Array.from(fallbackPerm.options, (option) => option.value)).toEqual(["", "full"]);
+
+    // Switching the fallback provider to command-code allows accept-edits, then switching back to pi clamps it to full.
+    const fallbackProvider = within(reviewFallbackGroup).getByLabelText(
+      "Fallback provider for review",
+    ) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(fallbackProvider, { target: { value: "command-code" } });
+    });
+    await flush();
+    expect(Array.from(fallbackPerm.options, (option) => option.value)).toEqual([
+      "",
+      "accept-edits",
+      "auto",
+      "full",
+    ]);
+
+    await act(async () => {
+      fireEvent.change(fallbackPerm, { target: { value: "accept-edits" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.review?.fallback?.permissionMode).toBe("accept-edits");
+
+    await act(async () => {
+      fireEvent.change(fallbackProvider, { target: { value: "pi" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.review?.fallback?.providerId).toBe("pi");
+    expect(lastWrite(rpc)?.presets?.review?.fallback?.permissionMode).toBe("full");
+  });
+
+  it("shows an inherited global preset fallback as disabled in project scope and drops empty preset fallbacks when saving", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-exec",
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "global-build",
+          fallback: { providerId: "command-code", model: "global-build-fb", permissionMode: "full" },
+        },
+      },
+    });
+    rpc.projectWorker.proj_alpha = {
+      presets: {
+        review: { providerId: "command-code", model: "review-a", fallback: {} },
+      },
+    };
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    // Inherited global Build preset displays its preset fallback as Inherited from Global and disabled.
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-inherited").textContent,
+    ).toContain("Inherited from Global");
+    const buildFallbackPerm = within(buildFallbackGroup).getByLabelText(
+      "Fallback permission mode for build",
+    ) as HTMLSelectElement;
+    expect(buildFallbackPerm.disabled).toBe(true);
+    expect(within(buildFallbackGroup).queryByRole("button", { name: "Clear fallback for build" })).toBeNull();
+
+    // Project Review preset with an empty fallback: {} treats it as unset and strips the empty fallback on save.
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    expect(
+      within(reviewFallbackGroup).getByTestId("worker-preset-review-fallback-inherited").textContent,
+    ).toContain("None");
+
+    const reviewRow = query.getByText("Review").closest("div")!;
+    const reviewPerm = within(reviewRow).getByLabelText("Permission mode") as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(reviewPerm, { target: { value: "auto" } });
+    });
+    await flush();
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: {
+        presets: {
+          review: {
+            providerId: "command-code",
+            model: "review-a",
+            permissionMode: "auto",
+          },
+        },
+      },
+    });
+  });
+
+  it("shows Uses worker fallback (not Inherited from Global) when a project preset replaces a global preset without setting a fallback", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-exec",
+      fallback: { providerId: "command-code", model: "worker-fb" },
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "global-build",
+          fallback: { providerId: "pi", model: "global-build-fb", permissionMode: "full" },
+        },
+      },
+    });
+    rpc.projectWorker.proj_alpha = {
+      presets: {
+        build: { providerId: "command-code", model: "project-build" },
+      },
+    };
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    const inheritedText = within(buildFallbackGroup).getByTestId(
+      "worker-preset-build-fallback-inherited",
+    ).textContent;
+    expect(inheritedText).toContain("Uses worker fallback (command-code / worker-fb)");
+    expect(inheritedText).not.toContain("Inherited from Global");
+    const setFallbackBtn = within(buildFallbackGroup).getByRole("button", {
+      name: "Set fallback for build",
+    }) as HTMLButtonElement;
+    expect(setFallbackBtn.disabled).toBe(false);
+  });
+
+  it("renders catalog-backed provider/model selects without reasoning or tier controls, shows the lane reasoning hint, and saves no reasoningLevel or serviceTier", async () => {
+    const multiModelSdk = makeSettingsSdk(
+      "accept-edits",
+      [
+        {
+          id: "command-code",
+          name: "Command Code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          name: "Pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      {
+        "command-code": [
+          { id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" },
+          { id: "fallback-b", name: "Fallback B", isDefault: false, defaultReasoningEffort: "low" },
+        ],
+        pi: [{ id: "pi-fast", name: "Pi Fast", isDefault: true, defaultReasoningEffort: "medium" }],
+      },
+    );
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "review-a",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+        },
+      },
+    });
+    const slot = mountSettings(rpc, multiModelSdk);
+    await flush();
+    const query = within(slot.container);
+
+    // 1. Clicking Set fallback strips reasoningLevel and serviceTier from the saved preset fallback.
+    await click(query.getByRole("button", { name: "Set fallback for review" }));
+    const afterSet = lastWrite(rpc)?.presets?.review?.fallback;
+    expect(afterSet).toEqual({
+      providerId: "command-code",
+      model: "model-a",
+      permissionMode: "accept-edits",
+    });
+    expect("reasoningLevel" in (afterSet ?? {})).toBe(false);
+    expect("serviceTier" in (afterSet ?? {})).toBe(false);
+
+    // 2. Preset fallback renders plain provider/model selects (no host ProviderModelPicker, no reasoning or tier controls) and shows the lane reasoning hint.
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    expect(within(reviewFallbackGroup).queryByTestId("bb-provider-model-picker")).toBeNull();
+    expect(within(reviewFallbackGroup).queryByLabelText("Reasoning level")).toBeNull();
+    expect(within(reviewFallbackGroup).queryByLabelText("Service tier")).toBeNull();
+    expect(
+      within(reviewFallbackGroup).getByTestId("worker-preset-review-fallback-reasoning-hint")
+        .textContent,
+    ).toBe("Retries keep this lane's reasoning (high)");
+
+    // 3. Changing the fallback model via the plain model select keeps no reasoningLevel or serviceTier.
+    const modelSelect = within(reviewFallbackGroup).getByLabelText(
+      "Fallback model for review",
+    ) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(modelSelect, { target: { value: "fallback-b" } });
+    });
+    await flush();
+    const afterModelChange = lastWrite(rpc)?.presets?.review?.fallback;
+    expect(afterModelChange).toEqual({
+      providerId: "command-code",
+      model: "fallback-b",
+      permissionMode: "accept-edits",
+    });
+    expect("reasoningLevel" in (afterModelChange ?? {})).toBe(false);
+    expect("serviceTier" in (afterModelChange ?? {})).toBe(false);
+  });
+
+  it("shows an accurate hint when a preset holds only a fallback", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      presets: {
+        research: {
+          fallback: { providerId: "pi", model: "pi-fast", permissionMode: "full" },
+        },
+      },
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    const researchSection = query.getByTestId("worker-preset-research");
+    expect(researchSection.textContent).toContain(
+      "Runs on the worker execution; only its fallback is set.",
+    );
+    expect(researchSection.textContent).not.toContain("Saved without a provider and model");
+    expect(within(researchSection).getByRole("group", { name: "Fallback for research" })).toBeTruthy();
+  });
+
+  it("clears and disables the preset fallback model select without saving when switching to a provider with no models, and shows an inline error on catalog load failure", async () => {
+    const baseSdk = makeSettingsSdk(
+      "accept-edits",
+      [
+        {
+          id: "command-code",
+          name: "Command Code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "broken-provider",
+          name: "Broken Provider",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+        {
+          id: "empty-provider",
+          name: "Empty Provider",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      {
+        "command-code": [
+          { id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" },
+        ],
+        "empty-provider": [],
+      },
+    );
+    const sdkWithErrors = {
+      ...baseSdk,
+      providers: {
+        models: async (input?: { providerId?: string }) => {
+          if (input?.providerId === "broken-provider") {
+            return {
+              models: [],
+              modelLoadError: { code: "offline", message: "provider unreachable" },
+            };
+          }
+          return baseSdk.providers.models(input);
+        },
+      },
+    };
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "review-a",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+          fallback: {
+            providerId: "command-code",
+            model: "model-a",
+            permissionMode: "accept-edits",
+          },
+        },
+      },
+    });
+    const slot = mountSettings(rpc, sdkWithErrors as ReturnType<typeof makeSettingsSdk>);
+    await flush();
+    const query = within(slot.container);
+
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    const providerSelect = within(reviewFallbackGroup).getByLabelText(
+      "Fallback provider for review",
+    ) as HTMLSelectElement;
+    const modelSelect = within(reviewFallbackGroup).getByLabelText(
+      "Fallback model for review",
+    ) as HTMLSelectElement;
+
+    const workerWrites = () => rpc.calls.filter((call) => call.method === "set_worker_execution");
+    expect(workerWrites()).toHaveLength(0);
+    expect(modelSelect.value).toBe("model-a");
+    expect(modelSelect.disabled).toBe(false);
+
+    // 1. Switching to a provider whose models failed to load clears and disables model select,
+    // does not save the old model, and shows the inline catalog load error.
+    await act(async () => {
+      fireEvent.change(providerSelect, { target: { value: "broken-provider" } });
+    });
+    await flush();
+    expect(workerWrites()).toHaveLength(0);
+    expect(modelSelect.value).toBe("");
+    expect(modelSelect.disabled).toBe(true);
+    expect(
+      within(reviewFallbackGroup).getByTestId("worker-preset-review-fallback-load-error")
+        .textContent,
+    ).toBe("Could not load models for broken-provider");
+
+    // 2. Switching to a provider with an empty model list clears and disables model select
+    // without saving, and does not show a catalog load error.
+    await act(async () => {
+      fireEvent.change(providerSelect, { target: { value: "empty-provider" } });
+    });
+    await flush();
+    expect(workerWrites()).toHaveLength(0);
+    expect(modelSelect.value).toBe("");
+    expect(modelSelect.disabled).toBe(true);
+    expect(
+      within(reviewFallbackGroup).queryByTestId("worker-preset-review-fallback-load-error"),
+    ).toBeNull();
+
+    // 3. Switching back to the saved provider restores its model and re-enables selection.
+    await act(async () => {
+      fireEvent.change(providerSelect, { target: { value: "command-code" } });
+    });
+    await flush();
+    expect(workerWrites()).toHaveLength(0);
+    expect(modelSelect.value).toBe("model-a");
+    expect(modelSelect.disabled).toBe(false);
+  });
+
+  it("calls toast.warning when global or project worker saves return warnings", async () => {
+    const warnSpy = vi.spyOn(toast, "warning").mockImplementation(() => "");
+    try {
+      const rpc = makeSettingsRpc();
+      const baseSetWorker = rpc.handlers.set_worker_execution;
+      const baseSetProjectWorker = rpc.handlers.set_project_worker;
+      let nextGlobalWarnings: string[] | undefined = [
+        "Catalog unreadable for fallback.",
+        "Capability metadata missing.",
+      ];
+      let nextProjectWarnings: string[] | undefined = [
+        'Provider "acp-antigravity" is currently unavailable.',
+      ];
+
+      rpc.handlers.set_worker_execution = async (input) => {
+        const saved = await baseSetWorker(input);
+        return nextGlobalWarnings === undefined ? saved : { ...saved, warnings: nextGlobalWarnings };
+      };
+      rpc.handlers.set_project_worker = async (input) => {
+        const saved = await baseSetProjectWorker(input);
+        return nextProjectWarnings === undefined
+          ? saved
+          : { ...saved, warnings: nextProjectWarnings };
+      };
+
+      const slot = mountSettings(rpc);
+      await flush();
+
+      // 1. Global save returning multiple warnings triggers toast.warning with joined text.
+      await click(within(slot.container).getByRole("button", { name: "Custom" }));
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "Catalog unreadable for fallback. Capability metadata missing.",
+      );
+
+      // 2. Global save returning no warnings does not trigger toast.warning.
+      warnSpy.mockClear();
+      nextGlobalWarnings = undefined;
+      await click(within(slot.container).getByRole("button", { name: "Inherit" }));
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      // 3. Project save returning warnings triggers toast.warning.
+      const scopeSelect = within(slot.container).getByLabelText(
+        "Scope",
+      ) as HTMLSelectElement;
+      await act(async () => {
+        fireEvent.change(scopeSelect, { target: { value: "proj_alpha" } });
+      });
+      await flush();
+      await click(within(slot.container).getByRole("button", { name: "Custom" }));
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Provider "acp-antigravity" is currently unavailable.',
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("shows inline unavailable and not-in-catalog markers for kept stored pairs without needing a save", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "acp-antigravity",
+      model: "claude-sonnet-5-5",
+      fallback: { providerId: "gone", model: "x/legacy" },
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "model-a",
+          fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+        },
+        build: {
+          providerId: "gone",
+          model: "x/legacy",
+        },
+      },
+    });
+    const sdk = makeSettingsSdk("accept-edits", [
+      {
+        id: "command-code",
+        name: "Command Code",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+      },
+      {
+        id: "acp-antigravity",
+        name: "Antigravity",
+        available: false,
+      },
+    ]);
+    const slot = mountSettings(rpc, sdk);
+    await flush();
+
+    expect(
+      within(slot.container).getByTestId("worker-execution-unavailable").textContent,
+    ).toBe("(provider unavailable)");
+    expect(
+      within(slot.container).getByTestId("worker-fallback-unavailable").textContent,
+    ).toBe("(provider not in catalog)");
+    expect(
+      within(slot.container).getByTestId("worker-preset-review-fallback-unavailable").textContent,
+    ).toBe("(provider unavailable)");
+    expect(
+      within(slot.container).getByTestId("worker-preset-build-unavailable").textContent,
+    ).toBe("(provider not in catalog)");
+    expect(
+      within(slot.container).queryByTestId("worker-preset-review-unavailable"),
+    ).toBeNull();
   });
 });
