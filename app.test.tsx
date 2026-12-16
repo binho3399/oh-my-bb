@@ -219,6 +219,87 @@ describe("thread composer", () => {
     expect(within(document.body).queryByTestId("orch-details-panel")).toBeNull();
   });
 
+  it("does not submit an enclosing form when toggling orchestrator mode", async () => {
+    const rpc = makeRpc();
+    mount(Host, rpc, threadOptions());
+    const toggle = mount(Toggle, rpc, threadOptions());
+    await flush();
+
+    const originalParent = toggle.container.parentNode;
+    const form = document.createElement("form");
+    const onSubmit = vi.fn();
+    const handleSubmit = (event: Event) => {
+      event.preventDefault();
+      onSubmit(event);
+    };
+    form.addEventListener("submit", handleSubmit);
+    document.body.appendChild(form);
+    form.appendChild(toggle.container);
+
+    try {
+      const button = toggleButton(toggle);
+      expect(button.getAttribute("type")).toBe("button");
+
+      await click(button);
+
+      expect(rpc.calls.some((call) => call.method === "set_enabled")).toBe(true);
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      await click(trigger(toggle)!);
+      const turnOff = within(document.body).getByRole("button", { name: "Turn off" });
+      expect(turnOff.getAttribute("type")).toBe("button");
+    } finally {
+      form.removeEventListener("submit", handleSubmit);
+      if (originalParent) {
+        originalParent.appendChild(toggle.container);
+      } else {
+        document.body.appendChild(toggle.container);
+      }
+      form.remove();
+    }
+  });
+
+  it("ignores a stale get_state reload that resolves after turning orchestrator mode off", async () => {
+    const rpc = makeRpc({ enabled: true });
+    let deferNextGetState = false;
+    let resolveStaleGetState: ((value: StateDto) => void) | null = null;
+    const baseGetState = rpc.handlers.get_state;
+    rpc.handlers.get_state = async () => {
+      if (deferNextGetState) {
+        deferNextGetState = false;
+        const staleSnapshot = { ...rpc.state };
+        return new Promise<StateDto>((resolve) => {
+          resolveStaleGetState = () => resolve(staleSnapshot);
+        });
+      }
+      return baseGetState();
+    };
+
+    const host = mount(Host, rpc, threadOptions());
+    const toggle = mount(Toggle, rpc, threadOptions());
+    await flush();
+    expect(toggleButton(toggle).getAttribute("aria-pressed")).toBe("true");
+
+    // Start a background reload while enabled is still true.
+    deferNextGetState = true;
+    await act(async () => {
+      await host.behavior.emitRealtime("orchestrator-state", { at: Date.now() });
+    });
+    expect(resolveStaleGetState).not.toBeNull();
+
+    // User turns orchestrator mode off before the stale reload finishes.
+    await click(toggleButton(toggle));
+    expect(toggleButton(toggle).getAttribute("aria-pressed")).toBe("false");
+
+    // When the stale get_state finally resolves, the UI must remain off.
+    await act(async () => {
+      resolveStaleGetState!(baseState({ enabled: true }));
+    });
+    await flush();
+    expect(toggleButton(toggle).getAttribute("aria-pressed")).toBe("false");
+    expect(trigger(toggle)).toBeNull();
+  });
+
   it("renders no banner and shows the trigger only while enabled", async () => {
     const rpc = makeRpc({ enabled: true });
     const host = mount(Host, rpc, threadOptions());

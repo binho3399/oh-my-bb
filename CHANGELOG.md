@@ -10,6 +10,30 @@ v0.1.4 (MIT License). Upstream release history is preserved below.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
+### Fixed
+
+- Prevented explicitly disabled threads from being re-enabled by
+  `defaultForNewThreads` after KV state eviction (budget pruning) or
+  archive/unarchive: `resolveThreadState` now distinguishes an explicit
+  `{ enabled: false }` thread metadata mirror from an absent mirror and from
+  transient metadata read errors, and explicit `setEnabled(threadId, false)`
+  always persists the off mirror even before first dispatch.
+- Eliminated async race conditions between `setEnabled(false)` and in-flight
+  `message.dispatch` default application, evicted-mirror recovery, and
+  out-of-order `syncMirror` writes by serializing per-thread mirror writes,
+  reading latest authoritative KV state, and guarding default/recovery writes
+  when a row already exists.
+- Fixed composer toggle and **Turn off** UI reliability: added explicit
+  `type="button"` to composer buttons so they never submit an enclosing form,
+  guarded `OrchestratorHost` against stale `get_state` / `get_default` reloads
+  and duplicate clicks while a toggle is in flight, and wired the details
+  popover's **Turn off** button directly to `setEnabled(false)`.
+- Updated `get_state` RPC and `bb orchestrator-mode status` to fall back
+  read-only to an enabled thread mirror when the KV row was evicted or archived,
+  keeping UI state aligned with active enforcement.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

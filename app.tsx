@@ -80,6 +80,7 @@ interface Controller {
   /** Thread scope only: the effective enforcement level and caught direct work. */
   enforcement: EnforcementLevel;
   violations: Violation[];
+  setEnabled(next: boolean): Promise<void>;
   toggle(): Promise<void>;
 }
 
@@ -150,14 +151,22 @@ function OrchestratorHost() {
   const [state, setState] = useState<OrchestratorStateDto | null>(null);
   const [defaultEnabled, setDefaultEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
+  const requestSeqRef = useRef(0);
+  const busyRef = useRef(false);
+  const activeKeyRef = useRef(key);
+  activeKeyRef.current = key;
 
   const load = useCallback(async () => {
     if (key === null) return;
+    const seq = ++requestSeqRef.current;
     try {
       if (threadId !== null) {
-        setState(await rpc.call("get_state", { threadId }));
+        const next = await rpc.call("get_state", { threadId });
+        if (requestSeqRef.current !== seq || activeKeyRef.current !== key) return;
+        setState(next);
       } else {
         const next = await rpc.call("get_default");
+        if (requestSeqRef.current !== seq || activeKeyRef.current !== key) return;
         setDefaultEnabled(next.enabled);
       }
     } catch {
@@ -167,9 +176,16 @@ function OrchestratorHost() {
   }, [key, threadId, rpc]);
 
   useEffect(() => {
+    setState(null);
     void load();
+    return () => {
+      requestSeqRef.current += 1;
+    };
   }, [load]);
   useRealtime("orchestrator-state", () => {
+    // Skip background reloads while an explicit toggle is in flight so a
+    // pre-toggle snapshot cannot overwrite the authoritative RPC response.
+    if (busyRef.current) return;
     void load();
   });
 
@@ -177,12 +193,17 @@ function OrchestratorHost() {
 
   const applyEnabled = useCallback(
     async (next: boolean) => {
-      if (key === null) return;
+      if (key === null || busyRef.current) return;
+      busyRef.current = true;
       setBusy(true);
+      const writeSeq = ++requestSeqRef.current;
       try {
         if (threadId !== null) {
           const updated = await rpc.call("set_enabled", { threadId, enabled: next });
-          setState(updated);
+          if (activeKeyRef.current === key) {
+            requestSeqRef.current = Math.max(requestSeqRef.current, writeSeq) + 1;
+            setState(updated);
+          }
           toast.success(
             next
               ? `Orchestrator mode on (${updated.effectiveEnforcement})`
@@ -190,7 +211,10 @@ function OrchestratorHost() {
           );
         } else {
           const updated = await rpc.call("set_default", { enabled: next });
-          setDefaultEnabled(updated.enabled);
+          if (activeKeyRef.current === key) {
+            requestSeqRef.current = Math.max(requestSeqRef.current, writeSeq) + 1;
+            setDefaultEnabled(updated.enabled);
+          }
           toast.success(
             next
               ? "New threads will start in orchestrator mode"
@@ -200,6 +224,7 @@ function OrchestratorHost() {
       } catch (cause) {
         toast.error(message(cause));
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     },
@@ -214,6 +239,7 @@ function OrchestratorHost() {
       busy,
       enforcement: state?.effectiveEnforcement ?? "guard",
       violations: state?.violations ?? [],
+      setEnabled: applyEnabled,
       toggle: () => applyEnabled(!enabled),
     };
     registry.set(key, controller);
@@ -398,13 +424,14 @@ function OrchestratorDetails({
             </div>
           ) : null}
           <Button
+            type="button"
             variant="ghost"
             size="sm"
             className="h-6 self-end px-2 text-xs"
             disabled={controller.busy}
             onClick={() => {
               setOpen(false);
-              void controller.toggle();
+              void controller.setEnabled(false);
             }}
           >
             Turn off
@@ -435,6 +462,7 @@ function OrchestratorToggle() {
   const statusSummary = compactStatusLabel(controller.enforcement, controller.violations.length);
   const button = (
     <Button
+      type="button"
       variant="ghost"
       size="icon"
       className="orch-toggle size-8"
