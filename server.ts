@@ -1953,22 +1953,24 @@ export default async function plugin(bb: BbPluginApi) {
 
   function mutateState(
     threadId: string,
-    update: (current: ThreadState) => ThreadState | null,
+    update: (current: ThreadState, existed: boolean) => ThreadState | null,
   ): Promise<ThreadState | undefined> {
     // Serialize the read as well as the write: parallel delegations and thread
     // toggles must derive their updates from the preceding committed state.
     return enqueue(async () => {
       const all = { ...(await readAll()) };
-      const current = normalize(all[threadId] ?? emptyState(Date.now()));
-      const next = update(current);
+      const existed = Object.prototype.hasOwnProperty.call(all, threadId);
+      const current = normalize(existed ? all[threadId]! : emptyState(Date.now()));
+      const next = update(current, existed);
       if (next === null) {
-        if (all[threadId] === undefined) return undefined;
+        if (!existed) return undefined;
         delete all[threadId];
         await persist(prune(all, inFlightThreads(threadId)));
         return undefined;
       }
       next.touchedAt = Date.now();
       setRow(all, threadId, next);
+      missingMirror.delete(threadId);
       const pruned = prune(all, inFlightThreads(threadId));
       await persist(pruned);
       return pruned[threadId] ?? next;
@@ -2068,7 +2070,7 @@ export default async function plugin(bb: BbPluginApi) {
       const state = out[id]!;
       if (!eligible(id, state)) continue;
       delete out[id];
-      notEnabled.delete(id);
+      missingMirror.delete(id);
       dropped.push(id);
       count -= 1;
       bytes = byteLength(out);
@@ -2277,7 +2279,7 @@ export default async function plugin(bb: BbPluginApi) {
       for (const id of lastResortOrder()) {
         if (Object.keys(out).length <= MAX_THREADS && currentBytes <= MAX_STATE_BYTES) break;
         delete out[id];
-        notEnabled.delete(id);
+        missingMirror.delete(id);
         lastResortActions.push(`dropped ${id}`);
         currentBytes = byteLength(out);
       }
@@ -2437,7 +2439,9 @@ export default async function plugin(bb: BbPluginApi) {
       lastStopTurnId: enabled ? current.lastStopTurnId : null,
       lastReviewNudge: enabled ? current.lastReviewNudge : null,
     }));
-    await syncMirror(threadId, state?.enabled ?? false, state?.enforcement ?? null);
+    await syncMirror(threadId, state?.enabled ?? enabled, state?.enforcement ?? enforcement, {
+      explicit: true,
+    });
     if (active) {
       try {
         const text = enabled
@@ -2455,41 +2459,77 @@ export default async function plugin(bb: BbPluginApi) {
     return state ?? emptyState(Date.now());
   }
 
+  /** Serialize per-thread mirror writes so an older dispatch/toggle cannot overwrite a newer toggle. */
+  const mirrorQueues = new Map<string, Promise<void>>();
+
+  function enqueueMirror(threadId: string, work: () => Promise<void>): Promise<void> {
+    const prev = mirrorQueues.get(threadId) ?? Promise.resolve();
+    const next = prev.then(work, work);
+    const tail = next.then(
+      () => {
+        if (mirrorQueues.get(threadId) === tail) mirrorQueues.delete(threadId);
+      },
+      () => {
+        if (mirrorQueues.get(threadId) === tail) mirrorQueues.delete(threadId);
+      },
+    );
+    mirrorQueues.set(threadId, tail);
+    return next;
+  }
+
   async function syncMirror(
     threadId: string,
     enabled: boolean,
     enforcement: EnforcementLevel | null,
+    options?: { explicit?: boolean },
   ): Promise<void> {
-    try {
-      const current = await bb.sdk.threads.getPluginMetadata({ threadId });
-      const mirror = readMirror(current as Record<string, unknown>);
-      if (mirror !== null && mirror.enabled === enabled && mirror.enforcement === enforcement) {
-        return;
+    await enqueueMirror(threadId, async () => {
+      try {
+        const latest =
+          cache !== null && Object.prototype.hasOwnProperty.call(cache, threadId)
+            ? cache[threadId]!
+            : undefined;
+        const targetEnabled = latest !== undefined ? latest.enabled : enabled;
+        const targetEnforcement = latest !== undefined ? latest.enforcement : enforcement;
+        const current = await bb.sdk.threads.getPluginMetadata({ threadId });
+        const mirror = readMirror(current as Record<string, unknown>);
+        if (
+          mirror !== null &&
+          mirror.enabled === targetEnabled &&
+          mirror.enforcement === targetEnforcement
+        ) {
+          return;
+        }
+        // Passive calls (such as dispatch) leave mirror-less, disabled threads alone
+        // rather than writing an "off" entry onto every thread in the app. Explicit
+        // user toggles still persist `{ enabled: false }` so an eviction or
+        // archive/unarchive cannot cause the new-thread default to re-enable it.
+        if (mirror === null && !targetEnabled && options?.explicit !== true) return;
+        await bb.sdk.threads.updatePluginMetadata({
+          threadId,
+          set: writeMirror({ enabled: targetEnabled, enforcement: targetEnforcement }),
+        });
+      } catch (cause) {
+        // A missing thread (deleted between the write and the mirror) is normal.
+        bb.log.warn(`mirror sync failed for ${threadId}: ${String(cause)}`);
       }
-      // No mirror of ours and nothing to enforce: leave the namespace alone
-      // rather than writing an "off" entry onto every thread in the app.
-      if (mirror === null && !enabled) return;
-      await bb.sdk.threads.updatePluginMetadata({
-        threadId,
-        set: writeMirror({ enabled, enforcement }),
-      });
-    } catch (cause) {
-      // A missing thread (deleted between the write and the mirror) is normal.
-      bb.log.warn(`mirror sync failed for ${threadId}: ${String(cause)}`);
-    }
+    });
   }
 
   /**
    * The state record of a thread whose metadata mirror says it is enabled but
    * whose record the store no longer holds (evicted by a prune, or lost to a
-   * reload). Distinguishes a definite "not enabled" from a transient metadata
-   * read error so errors are never cached in `notEnabled`.
+   * reload). Distinguishes an explicit "disabled" mirror from an absent mirror
+   * (never governed) and from a transient metadata read error so errors are
+   * never cached and explicitly disabled threads are never re-enabled by the
+   * new-thread default after KV eviction.
    */
   async function recoverEnabledState(
     threadId: string,
   ): Promise<
     | { kind: "enabled"; state: ThreadState | undefined }
-    | { kind: "not-enabled" }
+    | { kind: "disabled" }
+    | { kind: "absent" }
     | { kind: "error" }
   > {
     let mirror: ReturnType<typeof readMirror> = null;
@@ -2499,47 +2539,107 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn(`mirror read failed for ${threadId}: ${String(cause)}`);
       return { kind: "error" };
     }
-    if (mirror === null || !mirror.enabled) return { kind: "not-enabled" };
+    if (mirror === null) return { kind: "absent" };
+    if (!mirror.enabled) return { kind: "disabled" };
     const head = await timelineHead(threadId);
-    bb.log.warn(`state record missing for enabled thread ${threadId}; rebuilt`);
-    const rebuilt = await mutateState(threadId, (current) =>
-      current.enabled
-        ? current
-        : {
-            ...current,
-            enabled: true,
-            enforcement: mirror!.enforcement,
-            enabledAt: current.enabledAt ?? new Date().toISOString(),
-            lastSeq: head.seq,
-            graceTurnIds: head.turnId === null ? [] : [head.turnId],
-            graceSlots: 1,
-          },
-    );
+    let rebuiltRow = false;
+    const rebuilt = await mutateState(threadId, (current, existed) => {
+      if (existed) return current;
+      rebuiltRow = true;
+      return {
+        ...current,
+        enabled: true,
+        enforcement: mirror!.enforcement,
+        enabledAt: current.enabledAt ?? new Date().toISOString(),
+        lastSeq: head.seq,
+        graceTurnIds: head.turnId === null ? [] : [head.turnId],
+        graceSlots: 1,
+      };
+    });
+    if (rebuiltRow) {
+      bb.log.warn(`state record missing for enabled thread ${threadId}; rebuilt`);
+    }
     return { kind: "enabled", state: rebuilt };
   }
 
   /**
-   * Threads whose metadata mirror definitely did not say enabled when their
-   * record was missing, so the dispatch path reads that metadata once, not per
-   * message. Metadata read errors are never cached here.
+   * Threads whose KV record was missing and whose metadata mirror definitely
+   * did not say enabled ("absent" = no mirror of ours; "disabled" = explicit
+   * `{ enabled: false }` mirror), so the dispatch path reads metadata once, not
+   * per message. Metadata read errors are never cached here.
    */
-  const notEnabled = new Set<string>();
+  const missingMirror = new Map<string, "absent" | "disabled">();
+
+  /**
+   * Resolve a thread's state, rebuilding an evicted record for a mirror-enabled
+   * thread while preserving the distinction between an explicitly disabled
+   * mirror, an absent mirror, and a transient metadata read error.
+   */
+  async function resolveThreadState(
+    threadId: string,
+  ): Promise<
+    | { kind: "state"; state: ThreadState }
+    | { kind: "disabled" }
+    | { kind: "absent" }
+    | { kind: "error" }
+  > {
+    const state = await getState(threadId);
+    if (state !== undefined) {
+      missingMirror.delete(threadId);
+      return { kind: "state", state };
+    }
+    const cached = missingMirror.get(threadId);
+    if (cached !== undefined) return { kind: cached };
+    const recovered = await recoverEnabledState(threadId);
+    if (recovered.kind === "absent" || recovered.kind === "disabled") {
+      missingMirror.set(threadId, recovered.kind);
+      return { kind: recovered.kind };
+    }
+    if (recovered.kind === "error") return { kind: "error" };
+    return recovered.state !== undefined
+      ? { kind: "state", state: recovered.state }
+      : { kind: "absent" };
+  }
 
   /** The thread's state, rebuilding an evicted record for a mirror-enabled thread. */
   async function getOrRecoverState(threadId: string): Promise<ThreadState | undefined> {
+    const resolved = await resolveThreadState(threadId);
+    return resolved.kind === "state" ? resolved.state : undefined;
+  }
+
+  /**
+   * Read-only state lookup for UI and status commands: falls back to an enabled
+   * metadata mirror when the KV row was evicted (or archived then unarchived)
+   * without mutating KV or touching timelines.
+   */
+  async function getDisplayState(threadId: string): Promise<ThreadState | undefined> {
     const state = await getState(threadId);
     if (state !== undefined) {
-      notEnabled.delete(threadId);
+      missingMirror.delete(threadId);
       return state;
     }
-    if (notEnabled.has(threadId)) return undefined;
-    const recovered = await recoverEnabledState(threadId);
-    if (recovered.kind === "not-enabled") {
-      notEnabled.add(threadId);
+    if (missingMirror.has(threadId)) return undefined;
+    try {
+      const mirror = readMirror(
+        (await bb.sdk.threads.getPluginMetadata({ threadId })) as Record<string, unknown>,
+      );
+      if (mirror === null) {
+        missingMirror.set(threadId, "absent");
+        return undefined;
+      }
+      if (!mirror.enabled) {
+        missingMirror.set(threadId, "disabled");
+        return undefined;
+      }
+      return {
+        ...emptyState(Date.now()),
+        enabled: true,
+        enforcement: mirror.enforcement,
+      };
+    } catch (cause) {
+      bb.log.warn(`mirror read failed for ${threadId}: ${String(cause)}`);
       return undefined;
     }
-    if (recovered.kind === "error") return undefined;
-    return recovered.state;
   }
 
   /**
@@ -3399,8 +3499,9 @@ export default async function plugin(bb: BbPluginApi) {
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
     const threadId = ctx.thread.id;
     try {
-      let state = await getOrRecoverState(threadId);
-      if (state === undefined) {
+      const resolved = await resolveThreadState(threadId);
+      let state = resolved.kind === "state" ? resolved.state : undefined;
+      if (resolved.kind === "absent") {
         const qualifies =
           live.defaultForNewThreads &&
           live.defaultEnabledAtMs > 0 &&
@@ -3416,28 +3517,40 @@ export default async function plugin(bb: BbPluginApi) {
           });
         if (qualifies) {
           const head = await timelineHead(threadId);
-          state = await mutateState(threadId, (current) => ({
-            ...current,
-            enabled: true,
-            enforcement: null,
-            enabledAt: new Date().toISOString(),
-            lastSeq: head.seq,
-            graceTurnIds: head.turnId === null ? [] : [head.turnId],
-            graceSlots: 1,
-          }));
-          bb.log.info(`orchestrator mode applied by default to ${threadId}`);
+          let appliedDefault = false;
+          state = await mutateState(threadId, (current, existed) => {
+            if (existed) return current;
+            appliedDefault = true;
+            return {
+              ...current,
+              enabled: true,
+              enforcement: null,
+              enabledAt: new Date().toISOString(),
+              lastSeq: head.seq,
+              graceTurnIds: head.turnId === null ? [] : [head.turnId],
+              graceSlots: 1,
+            };
+          });
+          if (appliedDefault) {
+            bb.log.info(`orchestrator mode applied by default to ${threadId}`);
+          }
         }
       }
       if (state === undefined) {
-        // We have never enforced this thread and the default does not reach it,
-        // so there is no mirror of ours to correct: leave the dispatch path
-        // beyond one metadata read per thread (a mirror-enabled thread whose
-        // record was evicted is rebuilt above), so a forged mirror is still
-        // caught and rewritten below.
+        // We have never enforced this thread (or the user explicitly disabled it
+        // and the record was evicted) and the default does not apply, so there is
+        // no mirror of ours to correct: leave the dispatch path beyond one
+        // metadata read per thread (a mirror-enabled thread whose record was
+        // evicted is rebuilt above), so a forged mirror is still caught and
+        // rewritten below.
         return { action: "proceed" as const };
       }
       await syncMirror(threadId, state.enabled, state.enforcement);
-      if (state.enabled) {
+      const effective =
+        cache !== null && Object.prototype.hasOwnProperty.call(cache, threadId)
+          ? cache[threadId]!
+          : state;
+      if (effective.enabled) {
         const settings = settingsFor(ctx.project.id);
         if (
           settings.childMessageDelivery === "queued" &&
@@ -3752,7 +3865,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("thread.deleted", ({ thread }) => {
     void (async () => {
-      notEnabled.delete(thread.id);
+      missingMirror.delete(thread.id);
       await dropWorkerRecord(thread.id);
       await mutateState(thread.id, () => null);
     })();
@@ -3761,7 +3874,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.archived", ({ thread }) => {
     void (async () => {
       // Unarchiving may find the mirror still enabled even when no KV record existed.
-      notEnabled.delete(thread.id);
+      missingMirror.delete(thread.id);
       await readAll();
       // A worker archived while its record is still in flight will not report
       // again, so close the record rather than count it forever. Preserve
@@ -4082,7 +4195,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     get_state: async ({ threadId }) =>
-      toDto(threadId, await getState(threadId), settingsFor(await projectOfThread(threadId))),
+      toDto(threadId, await getDisplayState(threadId), settingsFor(await projectOfThread(threadId))),
     set_enabled: async ({ threadId, enabled, enforcement }) => {
       const state = await setEnabled(threadId, enabled, enforcement ?? null);
       return toDto(threadId, state, settingsFor(await projectOfThread(threadId)));
@@ -4410,7 +4523,7 @@ export default async function plugin(bb: BbPluginApi) {
             const threadId = resolveThreadId(input.options.thread, ctx);
             const projectId = await projectOfThread(threadId);
             const effectiveWorker = workerFor(projectId);
-            const state = toDto(threadId, await getState(threadId), settingsFor(projectId));
+            const state = toDto(threadId, await getDisplayState(threadId), settingsFor(projectId));
             const scope =
               projectId === null ? null : { projectId, overridden: Object.keys(projectSettings[projectId] ?? {}) };
             const readWarnings = unavailablePairWarnings(effectiveWorker);
@@ -4522,7 +4635,6 @@ export default async function plugin(bb: BbPluginApi) {
                 ? null
                 : (input.options.enforcement as EnforcementLevel);
             const state = await setEnabled(threadId, true, enforcement);
-            await syncMirror(threadId, true, state.enforcement);
             const dto = toDto(threadId, state, settingsFor(await projectOfThread(threadId)));
             return render(
               input.options.json,
@@ -5169,7 +5281,8 @@ export default async function plugin(bb: BbPluginApi) {
     scanTimers.clear();
     scanning.clear();
     pendingRescan.clear();
-    notEnabled.clear();
+    missingMirror.clear();
+    mirrorQueues.clear();
   });
 
   bb.background.service("worker-catalog", {

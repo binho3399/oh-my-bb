@@ -1102,6 +1102,160 @@ describe("the dispatch checkpoint", () => {
       }),
     );
   });
+
+  it("does not re-enable an explicitly turned-off thread after KV eviction under defaultForNewThreads", async () => {
+    const { bb, harness } = await load({ defaultForNewThreads: true });
+    const target = "th_evicted_off";
+    const createdAt = Date.now();
+
+    // First dispatch enables the new thread by default.
+    await dispatch(harness, target, { createdAt });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: true, enforcement: null }));
+
+    // User explicitly turns orchestrator mode off.
+    await harness.behavior.callRpc("set_enabled", { threadId: target, enabled: false });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+
+    // Simulate KV eviction of the disabled thread (e.g., stage 1 budget prune or archive/unarchive).
+    await harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({ id: target, createdAt }),
+    });
+    await SETTLE_WAIT();
+    expect((await bb.storage.kv.get("state")) as Record<string, unknown>).not.toHaveProperty(target);
+
+    // Subsequent dispatches must keep the thread off instead of re-applying the default.
+    await dispatch(harness, target, { createdAt });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+    expect(await harness.behavior.callRpc("get_state", { threadId: target })).toMatchObject({
+      enabled: false,
+    });
+    expect((await bb.storage.kv.get("state")) as Record<string, unknown>).not.toHaveProperty(target);
+
+    // A second dispatch stays off without re-reading metadata (cached as disabled).
+    const metaReadsBefore = harness.inspection.sdk.callsTo("threads.getPluginMetadata").length;
+    await dispatch(harness, target, { createdAt });
+    expect(harness.inspection.sdk.callsTo("threads.getPluginMetadata")).toHaveLength(metaReadsBefore);
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+  });
+
+  it("persists an explicit off mirror before first dispatch so eviction cannot re-enable the thread", async () => {
+    const { bb, harness } = await load({ defaultForNewThreads: true });
+    const target = "th_pre_dispatch_off";
+    const createdAt = Date.now();
+
+    // Turn off before any message has been dispatched (metadata has no mirror yet).
+    expect(metadata[target]).toBeUndefined();
+    await harness.behavior.callRpc("set_enabled", { threadId: target, enabled: false });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+
+    // Evict from KV (archive/unarchive or budget prune).
+    await harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({ id: target, createdAt }),
+    });
+    await SETTLE_WAIT();
+    expect((await bb.storage.kv.get("state")) as Record<string, unknown>).not.toHaveProperty(target);
+
+    // Next dispatch must respect the persisted off mirror and stay disabled.
+    await dispatch(harness, target, { createdAt });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+    expect(await harness.behavior.callRpc("get_state", { threadId: target })).toMatchObject({
+      enabled: false,
+    });
+  });
+
+  it("does not apply defaultForNewThreads when metadata read fails transiently", async () => {
+    const { harness } = await load({ defaultForNewThreads: true });
+    const target = "th_meta_read_error";
+    metadata[target] = writeMirror({ enabled: false, enforcement: null });
+    harness.inspection.sdk.stub("threads.getPluginMetadata", async ({ threadId }) => {
+      if (threadId === target) throw new Error("transient metadata error");
+      return metadata[threadId] ?? {};
+    });
+
+    await dispatch(harness, target, { createdAt: Date.now() });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+  });
+
+  it("lets a concurrent set_enabled(false) win over an in-flight default dispatch", async () => {
+    const { harness } = await load({ defaultForNewThreads: true });
+    const target = "th_race_default_off";
+    const createdAt = Date.now();
+    let releaseTimeline!: () => void;
+    const timelineGate = new Promise<void>((resolve) => {
+      releaseTimeline = resolve;
+    });
+    let timelineEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      timelineEntered = resolve;
+    });
+
+    harness.inspection.sdk.stub("threads.timeline", async () => {
+      timelineEntered();
+      await timelineGate;
+      return { rows: [], maxSeq: 0 };
+    });
+
+    const pendingDispatch = dispatch(harness, target, { createdAt });
+    await entered;
+
+    // User turns orchestrator mode off while dispatch is awaiting timelineHead.
+    await harness.behavior.callRpc("set_enabled", { threadId: target, enabled: false });
+    releaseTimeline();
+    await pendingDispatch;
+
+    expect(await harness.behavior.callRpc("get_state", { threadId: target })).toMatchObject({
+      enabled: false,
+    });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+  });
+
+  it("lets a concurrent set_enabled(false) win over an in-flight mirror recovery", async () => {
+    const { harness } = await load();
+    const target = "th_race_recover_off";
+    metadata[target] = writeMirror({ enabled: true, enforcement: null });
+
+    let releaseTimeline!: () => void;
+    const timelineGate = new Promise<void>((resolve) => {
+      releaseTimeline = resolve;
+    });
+    let timelineEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      timelineEntered = resolve;
+    });
+
+    harness.inspection.sdk.stub("threads.timeline", async () => {
+      timelineEntered();
+      await timelineGate;
+      return { rows: [], maxSeq: 0 };
+    });
+
+    const pendingDispatch = dispatch(harness, target);
+    await entered;
+
+    await harness.behavior.callRpc("set_enabled", { threadId: target, enabled: false });
+    releaseTimeline();
+    await pendingDispatch;
+
+    expect(await harness.behavior.callRpc("get_state", { threadId: target })).toMatchObject({
+      enabled: false,
+    });
+    expect(metadata[target]).toEqual(writeMirror({ enabled: false, enforcement: null }));
+  });
+
+  it("reports enabled state from the mirror on get_state after archive without mutating KV", async () => {
+    const { bb, harness } = await load();
+    await enable(harness);
+    await harness.behavior.emitThreadEvent("thread.archived", {
+      thread: makeThreadResponse({ id: THREAD }),
+    });
+    await SETTLE_WAIT();
+    expect((await bb.storage.kv.get("state")) as Record<string, unknown>).not.toHaveProperty(THREAD);
+
+    expect(await harness.behavior.callRpc("get_state", { threadId: THREAD })).toMatchObject({
+      enabled: true,
+    });
+    expect((await bb.storage.kv.get("state")) as Record<string, unknown>).not.toHaveProperty(THREAD);
+  });
 });
 
 describe("the watchdog", () => {
