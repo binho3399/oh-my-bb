@@ -99,7 +99,10 @@ export interface WorkerExecution {
   permissionMode?: PermissionMode;
 }
 
-/** The five spawnable fields of {@link WorkerExecution}, excluding nested `fallback` and `presets`. */
+/**
+ * The five spawnable fields of {@link WorkerExecution}, excluding nested
+ * `fallback`, `fallbacks`, `modelRotation`, and `presets`.
+ */
 export const WORKER_EXECUTION_FIELDS = [
   "providerId",
   "model",
@@ -119,7 +122,8 @@ function copyExecutionField<K extends (typeof WORKER_EXECUTION_FIELDS)[number]>(
 
 /**
  * Extract only the five {@link WorkerExecution} fields, dropping `undefined`
- * entries and any nested `fallback` or `presets` keys.
+ * entries and any nested `fallback`, `fallbacks`, `modelRotation`, or `presets`
+ * keys.
  */
 export function executionFields(exec: WorkerExecution): WorkerExecution {
   const result: WorkerExecution = {};
@@ -275,33 +279,77 @@ export function subagentsOf(row: WorkRowLike, providerId?: string): string[] | n
   });
 }
 
+/** Maximum number of fallback entries allowed per worker or preset. */
+export const MAX_FALLBACKS = 5;
+
+/**
+ * How delegations pick and retry across a primary model and its fallback chain.
+ * `sequential` is the default: always start on the primary model and walk
+ * fallbacks in order when a worker fails.
+ */
+export const MODEL_ROTATION_MODES = [
+  "sequential",
+  "round-robin",
+  "round-robin-fallbacks",
+] as const;
+export type ModelRotationMode = (typeof MODEL_ROTATION_MODES)[number];
+
+/** Short UI labels for each {@link ModelRotationMode}. */
+export const MODEL_ROTATION_LABELS: Record<ModelRotationMode, string> = {
+  sequential: "Sequential",
+  "round-robin": "Round-robin all",
+  "round-robin-fallbacks": "Round-robin fallbacks",
+};
+
+/** One-line descriptions for each {@link ModelRotationMode}, for settings and CLI help. */
+export const MODEL_ROTATION_DESCRIPTIONS: Record<ModelRotationMode, string> = {
+  sequential: "Always starts on the primary model and tries fallbacks in order on failure.",
+  "round-robin":
+    "Rotates each delegation across the primary and fallback models, falling back along the ring on failure.",
+  "round-robin-fallbacks":
+    "Always starts on the primary model; on failure, rotates which fallback runs first and continues along the remaining fallbacks.",
+};
+
 /**
  * What the plugin stores for one saved worker kind: its execution overrides,
- * plus an optional fallback of its own.
+ * plus an optional fallback chain and rotation mode of its own.
  *
  * Separate from {@link WorkerExecution} for the same reason {@link WorkerConfig}
- * is: `fallback` must never reach `threads.spawn`, so the server strips it when
- * composing a spawn request.
+ * is: `fallback`, `fallbacks`, and `modelRotation` must never reach
+ * `threads.spawn`, so the server strips them when composing a spawn request.
  */
 export interface WorkerPresetExecution extends WorkerExecution {
   /**
-   * The fallback a delegation naming this preset retries on; absent means the
-   * worker-level fallback applies.
+   * The primary fallback a delegation naming this preset retries on; kept for
+   * backwards compatibility and mirrored to `fallbacks[0]` when a multi-entry
+   * chain is stored. Absent means the worker-level fallback chain applies.
    */
   fallback?: WorkerExecution;
+  /** Ordered fallback chain for this preset (max {@link MAX_FALLBACKS} entries). */
+  fallbacks?: WorkerExecution[];
+  /** Rotation strategy for this preset; absent inherits the worker-level mode. */
+  modelRotation?: ModelRotationMode;
 }
 
 /**
  * What the plugin stores for workers: the execution every delegation starts on,
- * plus the one to retry with when a worker fails.
+ * plus the fallback chain and rotation mode used to pick and retry candidates.
  *
  * Deliberately a separate type from {@link WorkerExecution}: that one is spread
- * straight into `threads.spawn`, and a `fallback` key inside it would be an
- * invalid spawn field.
+ * straight into `threads.spawn`, and a `fallback`, `fallbacks`, or
+ * `modelRotation` key inside it would be an invalid spawn field.
  */
 export interface WorkerConfig extends WorkerExecution {
-  /** Re-delegate the same brief on this when the first worker fails. */
+  /**
+   * Re-delegate the same brief on this when the first worker fails; kept for
+   * backwards compatibility and mirrored to `fallbacks[0]` when multiple
+   * fallbacks are stored.
+   */
   fallback?: WorkerExecution;
+  /** Ordered fallback chain for workers (max {@link MAX_FALLBACKS} entries). */
+  fallbacks?: WorkerExecution[];
+  /** Rotation strategy across primary and fallback models. Defaults to `sequential`. */
+  modelRotation?: ModelRotationMode;
   /**
    * Per-unit-class overrides, applied under a delegation's own arguments and
    * over the worker execution: a preset may set only the fields that differ, so
@@ -313,7 +361,8 @@ export interface WorkerConfig extends WorkerExecution {
 
 /**
  * True when `execution` names at least one defined {@link WorkerExecution} field
- * (ignoring nested `fallback` or `presets` keys if a superset object is passed).
+ * (ignoring nested `fallback`, `fallbacks`, `modelRotation`, or `presets` keys
+ * if a superset object is passed).
  */
 export function isNonEmptyExecution(
   execution: WorkerExecution | null | undefined,
@@ -323,8 +372,57 @@ export function isNonEmptyExecution(
 }
 
 /**
- * Strip `undefined` fields and empty nested `fallback` containers from a
- * presets map, dropping unknown preset names and entries that end up empty.
+ * Normalize legacy single `fallback` and multi-entry `fallbacks` into a clean,
+ * ordered list of non-empty fallback executions capped at {@link MAX_FALLBACKS}.
+ *
+ * Precedence: when `input.fallbacks` is explicitly provided (even if `[]`), it
+ * takes precedence over `input.fallback`; otherwise `input.fallback` is used if
+ * non-empty. When `presetOnly` is true, each item is filtered through
+ * {@link presetFallbackFields}.
+ */
+export function normalizeFallbacks(
+  input: { fallback?: WorkerExecution; fallbacks?: WorkerExecution[] } | undefined,
+  presetOnly = false,
+): WorkerExecution[] {
+  if (input === undefined) return [];
+  const raw =
+    input.fallbacks !== undefined
+      ? Array.isArray(input.fallbacks)
+        ? input.fallbacks
+        : []
+      : isNonEmptyExecution(input.fallback)
+        ? [input.fallback]
+        : [];
+  const result: WorkerExecution[] = [];
+  for (const item of raw) {
+    if (!isNonEmptyExecution(item)) continue;
+    const cleaned = presetOnly ? presetFallbackFields(item) : executionFields(item);
+    if (!isNonEmptyExecution(cleaned)) continue;
+    result.push(cleaned);
+    if (result.length >= MAX_FALLBACKS) break;
+  }
+  return result;
+}
+
+/**
+ * Produce the canonical sparse storage fields (`fallback` and optional
+ * `fallbacks`) for a normalized fallback list:
+ * - 0 entries: `{}`
+ * - 1 entry: `{ fallback: list[0] }` (omits `fallbacks` for backwards compatibility)
+ * - 2+ entries: `{ fallback: list[0], fallbacks: list.slice(0, MAX_FALLBACKS) }`
+ */
+export function canonicalFallbackFields(
+  list: readonly WorkerExecution[],
+): { fallback?: WorkerExecution; fallbacks?: WorkerExecution[] } {
+  const capped = list.filter((item) => isNonEmptyExecution(item)).slice(0, MAX_FALLBACKS);
+  if (capped.length === 0) return {};
+  if (capped.length === 1) return { fallback: capped[0] };
+  return { fallback: capped[0], fallbacks: capped };
+}
+
+/**
+ * Strip `undefined` fields, empty fallback entries, invalid rotation modes, and
+ * unknown preset names from a presets map, dropping entries that end up empty.
  * Returns `undefined` when no non-empty preset remains.
  */
 export function cleanPresets(
@@ -335,12 +433,14 @@ export function cleanPresets(
   for (const [name, preset] of Object.entries(presets)) {
     if (!isOneOf(WORKER_PRESETS, name) || preset === undefined) continue;
     const cleanedExecution = executionFields(preset);
-    const cleanedFallback = isNonEmptyExecution(preset.fallback)
-      ? presetFallbackFields(preset.fallback)
-      : undefined;
+    const cleanedFallbacks = canonicalFallbackFields(normalizeFallbacks(preset, true));
+    const cleanedRotation = isOneOf(MODEL_ROTATION_MODES, preset.modelRotation)
+      ? { modelRotation: preset.modelRotation }
+      : {};
     const cleanedPreset: WorkerPresetExecution = {
       ...cleanedExecution,
-      ...(isNonEmptyExecution(cleanedFallback) ? { fallback: cleanedFallback } : {}),
+      ...cleanedFallbacks,
+      ...cleanedRotation,
     };
     if (Object.keys(cleanedPreset).length > 0) {
       cleaned[name] = cleanedPreset;
@@ -350,19 +450,140 @@ export function cleanPresets(
 }
 
 /**
- * Effective retry target for a delegation naming `preset`: the preset's own
- * fallback when set, otherwise the worker-level fallback. An empty object
- * counts as unset.
+ * Effective ordered fallback chain for a delegation naming `preset`: the
+ * preset's own normalized fallbacks when non-empty, otherwise the worker-level
+ * fallbacks.
+ */
+export function fallbacksFor(
+  config: WorkerConfig | undefined,
+  preset: WorkerPresetName | undefined,
+): WorkerExecution[] {
+  if (config === undefined) return [];
+  if (preset !== undefined) {
+    const presetFallbacks = normalizeFallbacks(config.presets?.[preset], true);
+    if (presetFallbacks.length > 0) return presetFallbacks;
+  }
+  return normalizeFallbacks(config, false);
+}
+
+/**
+ * Effective primary retry target for a delegation naming `preset`: the first
+ * entry of {@link fallbacksFor}, or `undefined` when no fallback is configured.
  */
 export function fallbackFor(
   config: WorkerConfig | undefined,
   preset: WorkerPresetName | undefined,
 ): WorkerExecution | undefined {
-  if (config === undefined) return undefined;
-  const presetFallback =
-    preset === undefined ? undefined : config.presets?.[preset]?.fallback;
-  if (isNonEmptyExecution(presetFallback)) return presetFallback;
-  return isNonEmptyExecution(config.fallback) ? config.fallback : undefined;
+  return fallbacksFor(config, preset)[0];
+}
+
+/**
+ * Effective {@link ModelRotationMode} for a delegation naming `preset`: the
+ * preset's own mode when valid, otherwise the worker-level mode, defaulting to
+ * `"sequential"`.
+ */
+export function modelRotationFor(
+  config: WorkerConfig | undefined,
+  preset: WorkerPresetName | undefined,
+): ModelRotationMode {
+  if (config === undefined) return "sequential";
+  if (preset !== undefined) {
+    const presetRotation = config.presets?.[preset]?.modelRotation;
+    if (isOneOf(MODEL_ROTATION_MODES, presetRotation)) return presetRotation;
+  }
+  if (isOneOf(MODEL_ROTATION_MODES, config.modelRotation)) return config.modelRotation;
+  return "sequential";
+}
+
+/**
+ * Stable string identity over the five {@link WorkerExecution} fields, used to
+ * deduplicate candidates in a round-robin pool without delimiter collisions.
+ */
+export function executionIdentityKey(exec: WorkerExecution): string {
+  return JSON.stringify(WORKER_EXECUTION_FIELDS.map((field) => exec[field] ?? null));
+}
+
+/**
+ * Return a rotated copy of `items` starting at `startIndex` (modulo length,
+ * supporting negative indices). Returns `[]` when `items` is empty.
+ */
+export function rotateList<T>(items: readonly T[], startIndex: number): T[] {
+  const len = items.length;
+  if (len === 0) return [];
+  const mod = ((startIndex % len) + len) % len;
+  return [...items.slice(mod), ...items.slice(0, mod)];
+}
+
+/**
+ * Build `[primary, ...fallbacks]` while deduplicating any fallback whose
+ * {@link executionIdentityKey} matches an earlier entry, keeping `primary` at
+ * index 0 so it is never double-weighted in a round-robin pool.
+ */
+export function buildRoundRobinPool(
+  primary: WorkerExecution,
+  fallbacks: readonly WorkerExecution[],
+): WorkerExecution[] {
+  const pool: WorkerExecution[] = [primary];
+  const seen = new Set<string>([executionIdentityKey(primary)]);
+  for (const fallback of fallbacks) {
+    const key = executionIdentityKey(fallback);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pool.push(fallback);
+  }
+  return pool;
+}
+
+/** Input to {@link resolveCandidatePlan}. */
+export interface CandidatePlanInput {
+  primary: WorkerExecution;
+  fallbacks: readonly WorkerExecution[];
+  rotation: ModelRotationMode;
+  allowPrimaryRotation: boolean;
+  nextIndex: (poolSize: number) => number;
+}
+
+/** Ordered spawn candidates and whether fallback rotation should happen lazily on primary failure. */
+export interface CandidatePlan {
+  candidates: WorkerExecution[];
+  lazyFallbackRotation: boolean;
+}
+
+/**
+ * Order the candidate executions for a delegation according to the active
+ * {@link ModelRotationMode}.
+ *
+ * - `round-robin` (when `allowPrimaryRotation` is true): builds a deduplicated
+ *   pool `[primary, ...fallbacks]` and rotates it from `nextIndex(pool.length)`.
+ * - `round-robin-fallbacks`: keeps `primary` first without calling `nextIndex`,
+ *   setting `lazyFallbackRotation: true` when more than one fallback exists so
+ *   the server only advances the cursor if the primary actually fails.
+ * - `sequential` (or `round-robin` when `allowPrimaryRotation` is false): runs
+ *   `[primary, ...fallbacks]` in declared order.
+ */
+export function resolveCandidatePlan(input: CandidatePlanInput): CandidatePlan {
+  const { primary, fallbacks, rotation, allowPrimaryRotation, nextIndex } = input;
+  if (fallbacks.length === 0) {
+    return { candidates: [primary], lazyFallbackRotation: false };
+  }
+  if (rotation === "round-robin" && allowPrimaryRotation) {
+    const pool = buildRoundRobinPool(primary, fallbacks);
+    if (pool.length <= 1) {
+      return { candidates: [primary], lazyFallbackRotation: false };
+    }
+    const start = nextIndex(pool.length);
+    return { candidates: rotateList(pool, start), lazyFallbackRotation: false };
+  }
+  if (rotation === "round-robin-fallbacks") {
+    return {
+      candidates: [primary, ...fallbacks],
+      lazyFallbackRotation: fallbacks.length > 1,
+    };
+  }
+  return {
+    candidates: [primary, ...fallbacks],
+    lazyFallbackRotation: false,
+  };
 }
 
 /** One model the SDK's own picker offers, with the provider that serves it. */
@@ -2787,6 +3008,40 @@ interface InstructionInput {
 }
 
 /**
+ * Display caps for fallback model summaries in {@link workerBudget}. Keeping
+ * single-fallback labels and multi-fallback lists within these bounds ensures
+ * `workerRetry + presetRetry` fits inside the {@link INSTRUCTION_LIMIT}
+ * headroom across every contract-shape combination without clamping `extra`.
+ */
+const MAX_SINGLE_FALLBACK_LABEL = 40;
+const MAX_FALLBACK_LIST_CHARS = 40;
+
+function truncateModelLabel(raw: string, maxLen: number): string {
+  return raw.length > maxLen ? `${raw.slice(0, maxLen - 3)}...` : raw;
+}
+
+function formatFallbackList(fallbacks: readonly WorkerExecution[]): string {
+  const rawNames = fallbacks.map((fb) => fb.model ?? "the project default");
+  const full = rawNames.map((name) => `\`${name}\``).join(", ");
+  if (full.length <= MAX_FALLBACK_LIST_CHARS) return full;
+
+  for (let count = rawNames.length - 1; count >= 1; count -= 1) {
+    const suffix = `, +${rawNames.length - count} more`;
+    const prefix = rawNames
+      .slice(0, count)
+      .map((name) => `\`${name}\``)
+      .join(", ");
+    if (prefix.length + suffix.length <= MAX_FALLBACK_LIST_CHARS) {
+      return `${prefix}${suffix}`;
+    }
+  }
+
+  const suffix = `, +${rawNames.length - 1} more`;
+  const maxNameLen = Math.max(4, MAX_FALLBACK_LIST_CHARS - suffix.length - 2);
+  return `\`${truncateModelLabel(rawNames[0]!, maxNameLen)}\`${suffix}`;
+}
+
+/**
  * One sentence naming the execution the workers get, or the fact that this
  * plugin overrides nothing. Kept next to the contract it is spliced into, and
  * deliberately short: `configure` truncates the whole block at 4096 characters.
@@ -2808,21 +3063,53 @@ function workerBudget(config: WorkerConfig | undefined): string {
     parts.length === 0
       ? "Workers run on this project's own execution defaults."
       : `Workers default to ${parts.join(", ")}, set by this plugin.`;
-  const fallback = isNonEmptyExecution(exec.fallback) ? exec.fallback : undefined;
-  const hasPresetFallback = WORKER_PRESETS.some((name) =>
-    isNonEmptyExecution(exec.presets?.[name]?.fallback),
+  const fallbacks = normalizeFallbacks(exec, false);
+  const rotation = modelRotationFor(exec, undefined);
+  const presetFallbackCounts = WORKER_PRESETS.map(
+    (name) => normalizeFallbacks(exec.presets?.[name], true).length,
   );
+  const hasPresetFallback = presetFallbackCounts.some((count) => count > 0);
+  const hasMultiPresetFallback = presetFallbackCounts.some((count) => count > 1);
+  const hasPresetRotation = WORKER_PRESETS.some((name) => {
+    const presetRotation = exec.presets?.[name]?.modelRotation;
+    return (
+      isOneOf(MODEL_ROTATION_MODES, presetRotation) &&
+      (presetRotation !== "sequential" || presetRotation !== rotation)
+    );
+  });
   // The orchestrator must not re-do a failed worker's unit by hand: the
   // delegation call already retried it.
-  const workerRetry =
-    fallback === undefined
-      ? ""
-      : ` A failed worker is retried once on \`${fallback.model ?? "the project default"}\` first.`;
-  const presetRetry = !hasPresetFallback
-    ? ""
-    : fallback === undefined
-      ? " Saved kinds with their own fallback retry once on it."
-      : " Saved kinds with their own fallback retry on it instead.";
+  let workerRetry = "";
+  if (fallbacks.length > 0) {
+    if (rotation === "round-robin") {
+      workerRetry = ` Delegations rotate round-robin across ${1 + fallbacks.length} models, falling back along the ring on failure.`;
+    } else if (rotation === "round-robin-fallbacks") {
+      const noun = fallbacks.length === 1 ? "fallback" : "fallbacks";
+      workerRetry = ` Delegations start on the primary model and rotate across ${fallbacks.length} ${noun} on failure.`;
+    } else if (fallbacks.length === 1) {
+      const label = truncateModelLabel(
+        fallbacks[0]!.model ?? "the project default",
+        MAX_SINGLE_FALLBACK_LABEL,
+      );
+      workerRetry = ` A failed worker is retried once on \`${label}\` first.`;
+    } else {
+      const models = formatFallbackList(fallbacks);
+      workerRetry = ` A failed worker retries across ${fallbacks.length} fallbacks (${models}).`;
+    }
+  }
+  let presetRetry = "";
+  if (hasPresetFallback && !hasMultiPresetFallback && !hasPresetRotation) {
+    presetRetry =
+      fallbacks.length === 0
+        ? " Saved kinds with their own fallback retry once on it."
+        : " Saved kinds with their own fallback retry on it instead.";
+  } else if (hasPresetFallback && hasPresetRotation) {
+    presetRetry = " Saved kinds with their own fallback chain or rotation apply that policy instead.";
+  } else if (hasMultiPresetFallback) {
+    presetRetry = " Saved kinds with their own fallbacks retry across their chain instead.";
+  } else if (hasPresetRotation) {
+    presetRetry = " Saved kinds with their own model rotation apply that policy instead.";
+  }
   return `${execution}${workerRetry}${presetRetry}`;
 }
 

@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_ENFORCEMENT,
+  MAX_FALLBACKS,
+  MODEL_ROTATION_DESCRIPTIONS,
+  MODEL_ROTATION_LABELS,
+  MODEL_ROTATION_MODES,
   PINNED_DELEGATION_FIELDS,
   WORKER_RETENTION,
   WORKER_WORKSPACES,
@@ -15,19 +19,29 @@ import {
   WORKER_MODEL_POLICIES,
   buildInstructions,
   buildNudge,
+  buildRoundRobinPool,
+  canonicalFallbackFields,
   classifyRow,
   cleanPresets,
   defaultAppliesTo,
   executionFields,
+  executionIdentityKey,
   fallbackFor,
+  fallbacksFor,
   isEnforcementLevel,
   isNonEmptyExecution,
   isReadOnlyCommand,
+  modelRotationFor,
+  normalizeFallbacks,
   readMirror,
+  resolveCandidatePlan,
+  rotateList,
   writeMirror,
   type ContractPresetId,
   type EnforcementLevel,
+  type ModelRotationMode,
   type WorkerConfig,
+  type WorkerExecution,
 } from "./shared";
 
 /** A minimal timeline work row, plus the id the classifier dedupes on. */
@@ -160,6 +174,384 @@ describe("worker fallback resolution", () => {
     });
     expect(cleanPresets({ build: { fallback: {} } })).toBeUndefined();
     expect(cleanPresets(undefined)).toBeUndefined();
+  });
+
+  it("normalizes legacy fallback and multi-fallback chains with precedence and MAX_FALLBACKS cap", () => {
+    expect(MAX_FALLBACKS).toBe(5);
+    expect(normalizeFallbacks(undefined)).toEqual([]);
+    expect(normalizeFallbacks({})).toEqual([]);
+    expect(normalizeFallbacks({ fallback: {} })).toEqual([]);
+
+    // Legacy single fallback
+    expect(normalizeFallbacks({ fallback: workerFallback })).toEqual([workerFallback]);
+
+    // Explicit fallbacks array takes precedence over legacy fallback (including empty [])
+    expect(
+      normalizeFallbacks({
+        fallback: workerFallback,
+        fallbacks: [buildFallback],
+      }),
+    ).toEqual([buildFallback]);
+    expect(
+      normalizeFallbacks({
+        fallback: workerFallback,
+        fallbacks: [],
+      }),
+    ).toEqual([]);
+
+    // Drops empty items without eating into MAX_FALLBACKS cap, and caps at MAX_FALLBACKS
+    const many: WorkerExecution[] = [
+      {},
+      { providerId: "p1", model: "m1" },
+      { model: undefined },
+      { providerId: "p2", model: "m2" },
+      { providerId: "p3", model: "m3" },
+      { providerId: "p4", model: "m4" },
+      { providerId: "p5", model: "m5" },
+      { providerId: "p6", model: "m6" },
+    ];
+    expect(normalizeFallbacks({ fallbacks: many })).toEqual([
+      { providerId: "p1", model: "m1" },
+      { providerId: "p2", model: "m2" },
+      { providerId: "p3", model: "m3" },
+      { providerId: "p4", model: "m4" },
+      { providerId: "p5", model: "m5" },
+    ]);
+
+    // presetOnly strips reasoningLevel & serviceTier and drops items that become empty
+    const withPresetOnlyFields: WorkerExecution[] = [
+      { reasoningLevel: "high", serviceTier: "fast" },
+      {
+        providerId: "claude-code",
+        model: "claude-sonnet-5-5",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+        permissionMode: "accept-edits",
+      },
+    ];
+    expect(normalizeFallbacks({ fallbacks: withPresetOnlyFields }, false)).toEqual(
+      withPresetOnlyFields,
+    );
+    expect(normalizeFallbacks({ fallbacks: withPresetOnlyFields }, true)).toEqual([
+      {
+        providerId: "claude-code",
+        model: "claude-sonnet-5-5",
+        permissionMode: "accept-edits",
+      },
+    ]);
+
+    // Defensive handling for non-array runtime input
+    expect(
+      normalizeFallbacks({ fallbacks: "bad" as unknown as WorkerExecution[] }),
+    ).toEqual([]);
+  });
+
+  it("produces sparse canonicalFallbackFields for backwards compatibility", () => {
+    expect(canonicalFallbackFields([])).toEqual({});
+    expect(canonicalFallbackFields([{}])).toEqual({});
+
+    const single = canonicalFallbackFields([workerFallback]);
+    expect(single).toEqual({ fallback: workerFallback });
+    expect("fallbacks" in single).toBe(false);
+
+    const pair = canonicalFallbackFields([workerFallback, buildFallback]);
+    expect(pair).toEqual({
+      fallback: workerFallback,
+      fallbacks: [workerFallback, buildFallback],
+    });
+
+    const seven = Array.from({ length: 7 }, (_, i) => ({
+      providerId: "claude-code",
+      model: `m-${i}`,
+    }));
+    const capped = canonicalFallbackFields(seven);
+    expect(capped.fallback).toEqual(seven[0]);
+    expect(capped.fallbacks).toEqual(seven.slice(0, MAX_FALLBACKS));
+  });
+
+  it("resolves multi-fallback chains and modelRotation across preset and worker levels", () => {
+    const fb1: WorkerExecution = { providerId: "claude-code", model: "claude-opus-5-5" };
+    const fb2: WorkerExecution = { providerId: "openai", model: "gpt-5" };
+    const pfb1: WorkerExecution = {
+      providerId: "claude-code",
+      model: "claude-sonnet-5-5",
+      reasoningLevel: "high",
+    };
+    const pfb2: WorkerExecution = { providerId: "google", model: "gemini-2.5-pro" };
+
+    const config: WorkerConfig = {
+      fallbacks: [fb1, fb2],
+      modelRotation: "round-robin",
+      presets: {
+        build: {
+          fallbacks: [pfb1, pfb2],
+          modelRotation: "round-robin-fallbacks",
+        },
+        review: {
+          fallbacks: [],
+          modelRotation: "sequential",
+        },
+        research: {
+          model: "claude-haiku-4-5",
+        },
+      },
+    };
+
+    expect(fallbacksFor(undefined, "build")).toEqual([]);
+    expect(fallbacksFor(config, undefined)).toEqual([fb1, fb2]);
+    expect(fallbacksFor(config, "build")).toEqual([
+      { providerId: "claude-code", model: "claude-sonnet-5-5" },
+      pfb2,
+    ]);
+    expect(fallbackFor(config, "build")).toEqual({
+      providerId: "claude-code",
+      model: "claude-sonnet-5-5",
+    });
+    // Preset with empty fallbacks array falls through to worker fallbacks
+    expect(fallbacksFor(config, "review")).toEqual([fb1, fb2]);
+    expect(fallbacksFor(config, "research")).toEqual([fb1, fb2]);
+
+    expect(modelRotationFor(undefined, "build")).toBe("sequential");
+    expect(modelRotationFor({}, undefined)).toBe("sequential");
+    expect(modelRotationFor(config, undefined)).toBe("round-robin");
+    expect(modelRotationFor(config, "build")).toBe("round-robin-fallbacks");
+    // Preset sequential explicitly overrides worker round-robin
+    expect(modelRotationFor(config, "review")).toBe("sequential");
+    // Preset without modelRotation inherits worker modelRotation
+    expect(modelRotationFor(config, "research")).toBe("round-robin");
+
+    // Invalid runtime values fall back safely
+    const invalid = {
+      modelRotation: "bogus" as unknown as ModelRotationMode,
+      presets: {
+        build: { modelRotation: "also-bogus" as unknown as ModelRotationMode },
+      },
+    } as WorkerConfig;
+    expect(modelRotationFor(invalid, "build")).toBe("sequential");
+    expect(modelRotationFor(invalid, undefined)).toBe("sequential");
+  });
+
+  it("keeps isNonEmptyExecution false when only fallbacks or modelRotation are set", () => {
+    expect(
+      isNonEmptyExecution({
+        fallback: workerFallback,
+        fallbacks: [workerFallback, buildFallback],
+        modelRotation: "round-robin",
+        presets: { build: { modelRotation: "round-robin" } },
+      } as WorkerConfig),
+    ).toBe(false);
+  });
+
+  it("cleans presets preserving multi-fallback chains, sparse single fallbacks, and modelRotation", () => {
+    const raw = {
+      build: {
+        fallbacks: [
+          { providerId: "claude-code", model: "m1", reasoningLevel: "high" },
+          {},
+          { providerId: "openai", model: "m2", serviceTier: "fast" },
+        ],
+        modelRotation: "round-robin" as const,
+      },
+      review: {
+        // Only modelRotation (no execution fields, no fallbacks) must be kept
+        modelRotation: "sequential" as const,
+      },
+      research: {
+        // Single entry in fallbacks collapses sparsely to { fallback } without fallbacks key
+        fallbacks: [{ providerId: "claude-code", model: "m3" }],
+        modelRotation: "invalid" as unknown as ModelRotationMode,
+      },
+    } as unknown as WorkerConfig["presets"];
+
+    const cleaned = cleanPresets(raw);
+    expect(cleaned).toEqual({
+      build: {
+        fallback: { providerId: "claude-code", model: "m1" },
+        fallbacks: [
+          { providerId: "claude-code", model: "m1" },
+          { providerId: "openai", model: "m2" },
+        ],
+        modelRotation: "round-robin",
+      },
+      review: {
+        modelRotation: "sequential",
+      },
+      research: {
+        fallback: { providerId: "claude-code", model: "m3" },
+      },
+    });
+    expect("fallbacks" in (cleaned?.research ?? {})).toBe(false);
+  });
+});
+
+describe("candidate ordering and round-robin helpers", () => {
+  const primary: WorkerExecution = { providerId: "claude-code", model: "claude-opus-5-5" };
+  const fbA: WorkerExecution = { providerId: "openai", model: "gpt-5" };
+  const fbB: WorkerExecution = { providerId: "google", model: "gemini-2.5-pro" };
+
+  it("builds stable, collision-free executionIdentityKey values over the 5 execution fields", () => {
+    expect(executionIdentityKey({ providerId: "claude-code", model: "m1" })).toBe(
+      executionIdentityKey({
+        providerId: "claude-code",
+        model: "m1",
+        reasoningLevel: undefined,
+      }),
+    );
+    expect(executionIdentityKey({ providerId: "a|b", model: "c" })).not.toBe(
+      executionIdentityKey({ providerId: "a", model: "b|c" }),
+    );
+    expect(
+      executionIdentityKey({ providerId: "claude-code", model: "m1", reasoningLevel: "high" }),
+    ).not.toBe(
+      executionIdentityKey({ providerId: "claude-code", model: "m1", reasoningLevel: "low" }),
+    );
+    expect(
+      executionIdentityKey({ providerId: "claude-code", model: "m1", serviceTier: "fast" }),
+    ).not.toBe(
+      executionIdentityKey({ providerId: "claude-code", model: "m1", serviceTier: "default" }),
+    );
+    expect(
+      executionIdentityKey({ providerId: "claude-code", model: "m1", permissionMode: "full" }),
+    ).not.toBe(
+      executionIdentityKey({ providerId: "claude-code", model: "m1", permissionMode: "auto" }),
+    );
+  });
+
+  it("rotates lists safely for empty, positive, wrapping, and negative indices", () => {
+    expect(rotateList([], 0)).toEqual([]);
+    expect(rotateList([], 3)).toEqual([]);
+    expect(rotateList(["a", "b", "c"], 0)).toEqual(["a", "b", "c"]);
+    expect(rotateList(["a", "b", "c"], 1)).toEqual(["b", "c", "a"]);
+    expect(rotateList(["a", "b", "c"], 2)).toEqual(["c", "a", "b"]);
+    expect(rotateList(["a", "b", "c"], 4)).toEqual(["b", "c", "a"]);
+    expect(rotateList(["a", "b", "c"], -1)).toEqual(["c", "a", "b"]);
+    expect(rotateList(["a", "b", "c"], -4)).toEqual(["c", "a", "b"]);
+  });
+
+  it("deduplicates buildRoundRobinPool while preserving primary at index 0 and first-seen order", () => {
+    const duplicatePrimary: WorkerExecution = {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+    };
+    const fbAWithReasoning: WorkerExecution = { ...fbA, reasoningLevel: "high" };
+    const pool = buildRoundRobinPool(primary, [
+      duplicatePrimary,
+      fbA,
+      { ...fbA },
+      fbB,
+      fbAWithReasoning,
+    ]);
+    expect(pool).toEqual([primary, fbA, fbB, fbAWithReasoning]);
+  });
+
+  it("resolves candidate plans across all rotation modes and allowPrimaryRotation flags", () => {
+    // No fallbacks -> never calls nextIndex
+    for (const rotation of MODEL_ROTATION_MODES) {
+      const nextIndex = vi.fn(() => 0);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [],
+          rotation,
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // Sequential -> primary then fallbacks in order, never calls nextIndex
+    {
+      const nextIndex = vi.fn(() => 1);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [fbA, fbB],
+          rotation: "sequential",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary, fbA, fbB], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // round-robin with allowPrimaryRotation = true -> dedupes pool and rotates by nextIndex
+    {
+      const nextIndex = vi.fn((poolSize: number) => {
+        expect(poolSize).toBe(3);
+        return 1;
+      });
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [{ ...primary }, fbA, fbB, { ...fbA }],
+          rotation: "round-robin",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [fbA, fbB, primary], lazyFallbackRotation: false });
+      expect(nextIndex).toHaveBeenCalledTimes(1);
+    }
+
+    // round-robin collapses to single candidate when all fallbacks duplicate primary
+    {
+      const nextIndex = vi.fn(() => 0);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [{ ...primary }],
+          rotation: "round-robin",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // round-robin with allowPrimaryRotation = false -> falls back to sequential without calling nextIndex
+    {
+      const nextIndex = vi.fn(() => 2);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [fbA, fbB],
+          rotation: "round-robin",
+          allowPrimaryRotation: false,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary, fbA, fbB], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // round-robin-fallbacks with >1 fallbacks -> primary first, lazyFallbackRotation = true, nextIndex not called
+    {
+      const nextIndex = vi.fn(() => 1);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [fbA, fbB],
+          rotation: "round-robin-fallbacks",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary, fbA, fbB], lazyFallbackRotation: true });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // round-robin-fallbacks with 1 fallback -> lazyFallbackRotation = false
+    {
+      const nextIndex = vi.fn(() => 0);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [fbA],
+          rotation: "round-robin-fallbacks",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary, fbA], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
   });
 });
 
@@ -913,28 +1305,78 @@ describe("the contract", () => {
     // A distinctive marker, so "the append survived" is checkable and not just "the
     // text is short enough".
     const appended = `RULES:${"x".repeat(EXTRA_INSTRUCTION_LIMIT - 6)}`;
+    const reminders = Array.from({ length: 5 }, (_, index) => `ran \`${"npm test " + index}\``);
+    const singleLongFallback: WorkerExecution[] = [
+      { providerId: "command-code", model: `command-code/${"f".repeat(187)}` },
+    ];
+    const threeMediumFallbacks: WorkerExecution[] = [
+      { providerId: "command-code", model: "command-code/fallback-model-alpha-1234567890" },
+      { providerId: "command-code", model: "command-code/fallback-model-beta-1234567890" },
+      { providerId: "command-code", model: "command-code/fallback-model-gamma-1234567890" },
+    ];
+    const fiveMaxFallbacks: WorkerExecution[] = Array.from({ length: MAX_FALLBACKS }, (_, i) => ({
+      providerId: "command-code",
+      model: `command-code/fb-${i}-${"m".repeat(182)}`,
+    }));
+    const fallbackScenarios: Array<{
+      worker: Pick<WorkerConfig, "fallback" | "fallbacks">;
+      presetBuild: NonNullable<WorkerConfig["presets"]>["build"];
+    }> = [
+      {
+        worker: { fallback: { providerId: "claude-code", model: "claude-opus-5-5" } },
+        presetBuild: {
+          model: "command-code/deepseek-v4.1-flash-fast",
+          fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" },
+        },
+      },
+      {
+        worker: { fallbacks: singleLongFallback },
+        presetBuild: {
+          model: "command-code/deepseek-v4.1-flash-fast",
+          fallbacks: singleLongFallback,
+          modelRotation: "round-robin",
+        },
+      },
+      {
+        worker: { fallbacks: threeMediumFallbacks },
+        presetBuild: {
+          model: "command-code/deepseek-v4.1-flash-fast",
+          fallbacks: threeMediumFallbacks,
+          modelRotation: "round-robin-fallbacks",
+        },
+      },
+      {
+        worker: { fallbacks: fiveMaxFallbacks },
+        presetBuild: {
+          model: "command-code/deepseek-v4.1-flash-fast",
+          fallbacks: fiveMaxFallbacks,
+          modelRotation: "round-robin",
+        },
+      },
+    ];
+
     for (const enforcement of levels) {
       for (const allowReadCommands of [true, false]) {
        for (const preset of CONTRACT_PRESETS) {
         for (const workspace of ["shared", "worktree", "mixed"] as const) {
         for (const modelPolicy of WORKER_MODEL_POLICIES) {
         for (const subagents of ORCHESTRATOR_SUBAGENT_POLICIES) {
+        for (const modelRotation of MODEL_ROTATION_MODES) {
+        for (const scenario of fallbackScenarios) {
         const text = buildInstructions({
           enforcement,
           allowReadCommands,
-          reminders: Array.from({ length: 5 }, (_, index) => `ran \`${"npm test " + index}\``),
+          reminders,
           workerConfig: {
             providerId: "command-code",
             model: `command-code/${"m".repeat(187)}`,
             reasoningLevel: "high",
             serviceTier: "fast",
             permissionMode: "accept-edits",
-            fallback: { providerId: "claude-code", model: "claude-opus-5-5" },
+            ...scenario.worker,
+            modelRotation,
             presets: {
-              build: {
-                model: "command-code/deepseek-v4.1-flash-fast",
-                fallback: { providerId: "claude-code", model: "claude-sonnet-5-5" },
-              },
+              build: scenario.presetBuild,
               review: { model: "claude-opus-5-5" },
               research: { reasoningLevel: "high" },
             },
@@ -953,6 +1395,8 @@ describe("the contract", () => {
         // the mechanism that makes room. Growing the contract means trimming it,
         // and this is the assertion that says so.
         expect(text).toContain(appended);
+        }
+        }
         }
         }
         }
@@ -1071,6 +1515,185 @@ describe("the contract", () => {
     });
     expect(emptyFallbacks).not.toContain("retried once");
     expect(emptyFallbacks).not.toContain("Saved kinds with their own fallback");
+  });
+
+  it("summarizes multi-fallback chains and model rotation modes concisely within INSTRUCTION_LIMIT", () => {
+    const seqMulti = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "openai", model: "gpt-5" },
+          { providerId: "google", model: "gemini-2.5-pro" },
+        ],
+      },
+    });
+    expect(seqMulti).toContain("A failed worker retries across 2 fallbacks (`gpt-5`, `gemini-2.5-pro`).");
+
+    const rrAll = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "openai", model: "gpt-5" },
+          { providerId: "google", model: "gemini-2.5-pro" },
+        ],
+        modelRotation: "round-robin",
+      },
+    });
+    expect(rrAll).toContain(
+      "Delegations rotate round-robin across 3 models, falling back along the ring on failure.",
+    );
+
+    const rrFallbacks = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "openai", model: "gpt-5" },
+          { providerId: "google", model: "gemini-2.5-pro" },
+        ],
+        modelRotation: "round-robin-fallbacks",
+      },
+    });
+    expect(rrFallbacks).toContain(
+      "Delegations start on the primary model and rotate across 2 fallbacks on failure.",
+    );
+
+    // Rotation mode without fallbacks emits no rotation/retry summary
+    const rrNoFallbacks = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        model: "claude-opus-5-5",
+        modelRotation: "round-robin",
+      },
+    });
+    expect(rrNoFallbacks).not.toContain("rotate round-robin");
+    expect(rrNoFallbacks).not.toContain("retried once");
+
+    // Preset multi-fallback and preset rotation summaries
+    const presetMulti = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        presets: {
+          build: {
+            fallbacks: [
+              { providerId: "openai", model: "gpt-5" },
+              { providerId: "google", model: "gemini-2.5-pro" },
+            ],
+          },
+        },
+      },
+    });
+    expect(presetMulti).toContain("Saved kinds with their own fallbacks retry across their chain instead.");
+
+    const presetRotation = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        fallbacks: [{ providerId: "openai", model: "gpt-5" }],
+        presets: {
+          build: {
+            modelRotation: "round-robin",
+          },
+        },
+      },
+    });
+    expect(presetRotation).toContain("Saved kinds with their own model rotation apply that policy instead.");
+
+    const presetBoth = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        presets: {
+          build: {
+            fallbacks: [
+              { providerId: "openai", model: "gpt-5" },
+              { providerId: "google", model: "gemini-2.5-pro" },
+            ],
+            modelRotation: "round-robin",
+          },
+        },
+      },
+    });
+    expect(presetBoth).toContain(
+      "Saved kinds with their own fallback chain or rotation apply that policy instead.",
+    );
+
+    // Single overly long fallback model is truncated so it never blows the contract budget
+    const singleLong = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        fallback: { providerId: "command-code", model: `command-code/${"f".repeat(187)}` },
+      },
+    });
+    expect(singleLong).toContain(`A failed worker is retried once on \`command-code/${"f".repeat(24)}...\` first.`);
+
+    // Long multi-fallback lists cap via "+N more" while keeping short leading names readable
+    const mixedList = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        fallbacks: [
+          { providerId: "openai", model: "gpt-5" },
+          { providerId: "google", model: "gemini-2.5-pro" },
+          { providerId: "command-code", model: `command-code/${"z".repeat(187)}` },
+        ],
+      },
+    });
+    expect(mixedList).toContain("A failed worker retries across 3 fallbacks (`gpt-5`, `gemini-2.5-pro`, +1 more).");
+
+    // Fits comfortably inside INSTRUCTION_LIMIT even with MAX_FALLBACKS long model ids + max extra
+    const appended = `RULES:${"x".repeat(EXTRA_INSTRUCTION_LIMIT - 6)}`;
+    const fiveLongFallbacks = Array.from({ length: MAX_FALLBACKS }, (_, i) => ({
+      providerId: "command-code",
+      model: `command-code/fallback-${i}-${"m".repeat(176)}`,
+    }));
+    const cappedFive = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: { fallbacks: fiveLongFallbacks },
+    });
+    expect(cappedFive).toContain("A failed worker retries across 5 fallbacks (");
+    expect(cappedFive).toContain("...`, +4 more).");
+
+    for (const modelPolicy of WORKER_MODEL_POLICIES) {
+      for (const modelRotation of MODEL_ROTATION_MODES) {
+        const text = buildInstructions({
+          enforcement: "guard",
+          allowReadCommands: true,
+          preset: "review-heavy",
+          workspace: "mixed",
+          modelPolicy,
+          subagents: "read-only",
+          reminders: Array.from({ length: 5 }, (_, index) => `ran \`npm test ${index}\``),
+          workerConfig: {
+            providerId: "command-code",
+            model: `command-code/${"m".repeat(187)}`,
+            reasoningLevel: "high",
+            serviceTier: "fast",
+            permissionMode: "accept-edits",
+            fallbacks: fiveLongFallbacks,
+            modelRotation,
+            presets: {
+              build: { fallbacks: fiveLongFallbacks, modelRotation: "round-robin" },
+              review: { model: "claude-opus-5-5" },
+              research: { reasoningLevel: "high" },
+            },
+          },
+          extra: appended,
+        });
+        expect(text.length).toBeLessThanOrEqual(INSTRUCTION_LIMIT);
+        expect(text).toContain("If you cannot delegate");
+        expect(text).toContain(appended);
+      }
+    }
   });
 
   it("names the delegation tool and forbids editing files", () => {
@@ -1379,9 +2002,17 @@ describe("worker setting constants and descriptions", () => {
   it("exports the worker setting lists and descriptions", () => {
     expect(WORKER_RETENTION).toEqual(["keep", "archive-checks", "archive-all"]);
     expect(WORKER_WORKSPACES).toEqual(["shared", "worktree", "mixed"]);
+    expect(MODEL_ROTATION_MODES).toEqual(["sequential", "round-robin", "round-robin-fallbacks"]);
     expect(Object.keys(WORKER_RETENTION_DESCRIPTIONS)).toEqual([...WORKER_RETENTION]);
     expect(Object.keys(WORKER_WORKSPACE_DESCRIPTIONS)).toEqual([...WORKER_WORKSPACES]);
     expect(Object.keys(WORKER_MODEL_POLICY_DESCRIPTIONS).sort()).toEqual(["flexible", "pinned"]);
+    expect(Object.keys(MODEL_ROTATION_LABELS)).toEqual([...MODEL_ROTATION_MODES]);
+    expect(Object.keys(MODEL_ROTATION_DESCRIPTIONS)).toEqual([...MODEL_ROTATION_MODES]);
+    expect(MODEL_ROTATION_LABELS).toEqual({
+      sequential: "Sequential",
+      "round-robin": "Round-robin all",
+      "round-robin-fallbacks": "Round-robin fallbacks",
+    });
   });
 });
 

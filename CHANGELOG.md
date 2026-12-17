@@ -10,6 +10,85 @@ v0.1.4 (MIT License). Upstream release history is preserved below.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- Ordered multi-fallback chains (`fallbacks`, up to `MAX_FALLBACKS = 5` entries)
+  at both worker level and per preset (`build`, `review`, `research`). Chains
+  are stored in a backwards-compatible canonical sparse format (`0` entries
+  omits both `fallback` and `fallbacks`; `1` entry stores only `fallback`;
+  `2..5` entries store `fallback` mirrored to `fallbacks[0]` alongside
+  `fallbacks`), read with `fallbacks` taking precedence over legacy `fallback`,
+  and resolved with project-over-global precedence (a project `fallbacks` chain
+  or complete `fallback` pair replaces the global worker chain, a legacy partial
+  project `fallback` patch merges over global `fallback`, and a project preset
+  replaces the Global preset of the same kind as a whole including its fallback
+  chain and rotation).
+- Model rotation modes (`modelRotation`: `sequential`, `round-robin`,
+  `round-robin-fallbacks`) at both worker and per-preset scope:
+  - `sequential` (default) always starts on the primary model and walks the
+    fallback chain in order on failure;
+  - `round-robin` rotates consecutive delegations across a deduplicated
+    `[primary, ...fallbacks]` ring and falls back along the rest of the ring on
+    failure;
+  - `round-robin-fallbacks` always starts on the primary model and lazily
+    advances a separate fallback cursor only when the primary actually fails
+    (with 2+ fallbacks configured).
+  Rotation cursors live in memory per scope (`${projectId ?? "global"}:${preset ?? "default"}`,
+  plus `:fallbacks` for `round-robin-fallbacks`), increment synchronously before
+  spawning so parallel fan-outs receive distinct consecutive indices, and clear
+  on plugin dispose. Under `flexible` model policy, call-level
+  `provider`/`providerId` or `model` overrides disable primary rotation for that
+  delegation.
+- Multi-hop synchronous fallback retry and automatic asynchronous fallback:
+  - Synchronous delegations (`waitForResult` omitted or `true`) walk the
+    resolved candidate plan under one shared total timeout deadline
+    (`timeoutSeconds`, 10–3,600s, default 900s), issuing a best-effort
+    `threads.stop` on each failed worker before spawning the next retry so
+    `provider-retry` cannot revive or double-run it, reusing `workerEnvironmentId`
+    (same checkout or worktree), and chaining `supersededBy` across attempts.
+  - Asynchronous delegations (`waitForResult: false`) now retry spawn failures
+    before returning and register remaining candidates for automatic fallback on
+    `thread.failed`: the handler deduplicates concurrent failure events,
+    best-effort stops the failed worker, reuses `workerEnvironmentId`, chains
+    `supersededBy` across multi-hop retries, falls back to combined failure
+    reporting and `checkReviews` when all candidates are exhausted, and cleans
+    up pending plans on `thread.idle`, `thread.deleted`, `thread.archived`, and
+    `onDispose`.
+- On-demand single-flight provider catalog refresh on cache misses during
+  save-time validation and delegation, preserving the cached catalog on refresh
+  failure and publishing `STATE_CHANGED` only when discovered providers/models
+  actually change.
+- `bb orchestrator-mode worker` CLI additions for fallback chains and rotation:
+  `--add-fallback` (appends a complete `--fallback-provider` +
+  `--fallback-model` entry up to 5), `--remove-fallback <index>` (1-based),
+  `--rotation <sequential|round-robin|round-robin-fallbacks>`, and
+  `--clear-rotation`, all working at worker level and with `--preset <name>`.
+  `worker`, `status`, and `scope --project` text output now show numbered
+  multi-fallback chains (`Fallback chain (N):`), non-default `Model rotation:`,
+  and per-preset fallback chains and rotation overrides.
+- Settings UI support for ordered fallback chains and model rotation at both
+  worker and preset levels: numbered fallback rows with reorder (`↑`/`↓`),
+  **Remove**, and **+ Add fallback** up to 5 entries (`Maximum 5 fallbacks
+  reached`), inline partial-override warnings when incomplete stored fallbacks
+  are present, and a **Model rotation** selector (`Sequential`,
+  `Round-robin all`, `Round-robin fallbacks`) with Global inheritance display
+  (`Inherit (<mode>)`, `Inherit global`, `Inherited from Global`, `overrides
+  Global`) in project scope.
+
+### Changed
+
+- Bounded `workerBudget` contract summaries (capping single-fallback labels and
+  multi-fallback lists with `+N more` and summarizing per-preset fallback chains
+  and rotation overrides in one sentence) so every contract combination stays
+  safely under `configure`'s 4096-character instruction limit.
+- `bb orchestrator-mode worker --clear` and
+  `bb orchestrator-mode scope --project <id> --clear-worker` now clear the
+  worker execution, fallback chain, and rotation override while keeping stored
+  presets. `worker` also rejects conflicting flag combinations involving
+  `--add-fallback`, `--remove-fallback`, `--rotation`, and `--clear-rotation`.
+
 ## [0.2.1] - 2026-12-16
 
 ### Fixed
