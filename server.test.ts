@@ -4469,13 +4469,15 @@ describe("settle() under cancellation and non-terminal status", () => {
   it("returns early with no side effects when the signal is aborted", async () => {
     const { bb, harness } = await armedWithFallback();
     let outputs = 0;
-    harness.inspection.sdk.stub("threads.wait", async () => { throw new Error("aborted"); });
+    const controller = new AbortController();
+    harness.inspection.sdk.stub("threads.wait", async () => {
+      controller.abort();
+      throw new Error("aborted");
+    });
     harness.inspection.sdk.stub("threads.get", async () =>
       makeThreadResponse({ id: WORKER, status: "error", parentThreadId: THREAD }),
     );
     harness.inspection.sdk.stub("threads.output", async () => { outputs += 1; return { output: "stale" }; });
-    const controller = new AbortController();
-    controller.abort();
 
     await harness.behavior
       .callAgentTool(DELEGATE_TOOL, { task: "Do it", verify: true }, { threadId: THREAD, projectId: "proj_1", signal: controller.signal })
@@ -9072,5 +9074,2156 @@ describe("per-preset worker fallback", () => {
         'Warning: Provider "offline" is currently unavailable (preset "review": "offline/y/m").',
       ].join("\n"),
     );
+  });
+});
+
+describe("on-demand worker catalog refresh", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (cause: unknown) => void;
+    const promise = new Promise<T>((yes, no) => {
+      resolve = yes;
+      reject = no;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function makeModelsResponse(ids: string[]) {
+    return {
+      providers: [],
+      models: ids.map((id) => ({
+        id,
+        model: id,
+        description: "",
+        isDefault: false,
+        supportedReasoningEfforts: [],
+        defaultReasoningEffort: "medium" as const,
+      })),
+    };
+  }
+
+  it("refreshes the catalog on demand to pick up newly added provider models across set_worker_execution, set_project_worker, worker CLI, and orchestrator_delegate", async () => {
+    const dynamicCatalog: ProviderCatalogFixture = {
+      providers: [
+        { id: "claude-code", available: true },
+        { id: "pi", available: true },
+      ],
+      models: {
+        "claude-code": [{ id: "claude-opus-5-5" }],
+        pi: [{ id: "pi-initial" }],
+      },
+    };
+    const { harness } = await load({ workerModelPolicy: "flexible" }, undefined, dynamicCatalog);
+    await enable(harness);
+
+    // 1. Add a new primary model, fallback model, and preset model to `pi` at runtime -> set_worker_execution RPC picks them up.
+    dynamicCatalog.models!.pi!.push(
+      { id: "pi-added-primary" },
+      { id: "pi-added-fallback" },
+      { id: "pi-added-preset" },
+    );
+    const savedGlobal = await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "pi",
+      model: "pi-added-primary",
+      fallback: { providerId: "pi", model: "pi-added-fallback" },
+      presets: {
+        build: { providerId: "pi", model: "pi-added-preset" },
+      },
+    });
+    expect(savedGlobal).toEqual({
+      providerId: "pi",
+      model: "pi-added-primary",
+      fallback: { providerId: "pi", model: "pi-added-fallback" },
+      presets: {
+        build: { providerId: "pi", model: "pi-added-preset" },
+      },
+    });
+    expect(
+      harness.inspection.logEntries.some(
+        (entry) => entry.level === "info" && entry.message.includes("worker-catalog refreshed"),
+      ),
+    ).toBe(true);
+
+    // 2. Add another model -> set_project_worker RPC picks it up.
+    dynamicCatalog.models!.pi!.push({ id: "pi-added-project" });
+    const savedProject = await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { providerId: "pi", model: "pi-added-project" },
+    });
+    expect(savedProject).toMatchObject({
+      own: { providerId: "pi", model: "pi-added-project" },
+      effective: { providerId: "pi", model: "pi-added-project" },
+    });
+
+    // 3. Add another model -> `worker` CLI picks it up.
+    dynamicCatalog.models!.pi!.push({ id: "pi-added-cli" });
+    const cli = await harness.behavior.runCli([
+      "worker",
+      "--provider",
+      "pi",
+      "--model",
+      "pi-added-cli",
+      "--json",
+    ]);
+    expect(cli.exitCode).toBe(0);
+    expect(JSON.parse(cli.stdout)).toMatchObject({
+      providerId: "pi",
+      model: "pi-added-cli",
+    });
+
+    // 4. Add another model -> orchestrator_delegate picks it up AND publishes STATE_CHANGED when catalog changes.
+    dynamicCatalog.models!.pi!.push({ id: "pi-added-delegate" });
+    const signalsBeforeDelegate = harness.inspection.realtimeSignals.filter(
+      (signal) => signal.channel === "orchestrator-state",
+    ).length;
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      {
+        task: "Use newly added pi model",
+        provider: "pi",
+        model: "pi-added-delegate",
+        waitForResult: false,
+      },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ providerId: "pi", model: "pi-added-delegate" });
+    const signalsAfterDelegate = harness.inspection.realtimeSignals.filter(
+      (signal) => signal.channel === "orchestrator-state",
+    ).length;
+    expect(signalsAfterDelegate).toBeGreaterThan(signalsBeforeDelegate);
+
+    // 5. Repeated typo with unchanged catalog does NOT publish spurious STATE_CHANGED or log refreshed.
+    const signalsBeforeTypo = harness.inspection.realtimeSignals.filter(
+      (signal) => signal.channel === "orchestrator-state",
+    ).length;
+    const refreshLogsBeforeTypo = harness.inspection.logEntries.filter((entry) =>
+      entry.message.includes("worker-catalog refreshed"),
+    ).length;
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Typo model", provider: "pi", model: "pi-still-nonexistent", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(/Unknown worker model "pi-still-nonexistent"/);
+    expect(
+      harness.inspection.realtimeSignals.filter((signal) => signal.channel === "orchestrator-state")
+        .length,
+    ).toBe(signalsBeforeTypo);
+    expect(
+      harness.inspection.logEntries.filter((entry) =>
+        entry.message.includes("worker-catalog refreshed"),
+      ).length,
+    ).toBe(refreshLogsBeforeTypo);
+  });
+
+  it("refreshes on demand when a shared model ID is newly added to another provider without mis-reconciling or throwing mismatch", async () => {
+    const sharedModel = "claude-sonnet-shared";
+    const dynamicCatalog: ProviderCatalogFixture = {
+      providers: [
+        { id: "claude-code", available: true },
+        { id: "pi", available: true },
+      ],
+      models: {
+        "claude-code": [{ id: sharedModel }, { id: "claude-opus-5-5" }],
+        pi: [{ id: "pi-initial" }],
+      },
+    };
+    const { harness } = await load({ workerModelPolicy: "flexible" }, undefined, dynamicCatalog);
+    await enable(harness);
+
+    // Now `pi` also offers `sharedModel` at runtime.
+    dynamicCatalog.models!.pi!.push({ id: sharedModel });
+
+    // Saving `{ providerId: "pi", model: sharedModel }` succeeds and keeps `pi` (does not mis-reconcile to `claude-code`).
+    const saved = await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "pi",
+      model: sharedModel,
+    });
+    expect(saved).toEqual({ providerId: "pi", model: sharedModel });
+
+    // Also test direct delegation with a second shared model newly added to `pi`.
+    const sharedModel2 = "claude-opus-5-5";
+    dynamicCatalog.models!.pi!.push({ id: sharedModel2 });
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      {
+        task: "Run shared model on pi",
+        provider: "pi",
+        model: sharedModel2,
+        waitForResult: false,
+      },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ providerId: "pi", model: sharedModel2 });
+  });
+
+  it("coalesces concurrent catalog-miss refreshes into a single flight", async () => {
+    const { harness } = await load(
+      { workerModelPolicy: "flexible" },
+      undefined,
+      {
+        providers: [{ id: "pi", available: true }],
+        models: { pi: [{ id: "pi-initial" }] },
+      },
+    );
+    await enable(harness);
+
+    const gate = deferred<void>();
+    let unfilteredCalls = 0;
+    harness.inspection.sdk.stub(
+      "providers.models",
+      async ({ providerId }: { providerId?: string } = {}) => {
+        if (providerId === undefined) {
+          unfilteredCalls += 1;
+          await gate.promise;
+          return {
+            providers: [{ id: "pi", available: true, displayName: "pi" }],
+            models: [],
+          };
+        }
+        return makeModelsResponse(["pi-initial", "pi-concurrent-a", "pi-concurrent-b"]);
+      },
+    );
+
+    const first = harness.behavior.callRpc("set_worker_execution", {
+      providerId: "pi",
+      model: "pi-concurrent-a",
+    });
+    const second = harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { providerId: "pi", model: "pi-concurrent-b" },
+    });
+
+    // Wait a tick so both callers enter refreshWorkerCatalog while the first request is in flight.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(unfilteredCalls).toBe(1);
+
+    gate.resolve();
+    const [savedGlobal, savedProject] = await Promise.all([first, second]);
+    expect(unfilteredCalls).toBe(1);
+    expect(savedGlobal).toEqual({ providerId: "pi", model: "pi-concurrent-a" });
+    expect(savedProject).toMatchObject({
+      own: { providerId: "pi", model: "pi-concurrent-b" },
+      effective: { providerId: "pi", model: "pi-concurrent-b" },
+    });
+  });
+
+  it.each(["throw", "modelLoadError"] as const)(
+    "warns, preserves the cached catalog, throws Unknown worker model, and keeps cached models working when refresh fails (%s)",
+    async (mode) => {
+      const { harness } = await load({}, undefined, {
+        providers: [{ id: "pi", available: true }],
+        models: { pi: [{ id: "pi-cached" }] },
+      });
+
+      harness.inspection.sdk.stub("providers.models", async () => {
+        if (mode === "throw") {
+          throw new Error("sdk refresh offline");
+        }
+        return {
+          providers: [],
+          models: [],
+          modelLoadError: { code: "timeout", providerId: "pi", detail: "offline" },
+        };
+      });
+
+      await expect(
+        harness.behavior.callRpc("set_worker_execution", {
+          providerId: "pi",
+          model: "pi-missing",
+        }),
+      ).rejects.toThrow(/Unknown worker model "pi-missing"/);
+
+      expect(
+        harness.inspection.logEntries.some(
+          (entry) =>
+            entry.level === "warn" &&
+            entry.message.includes("worker provider catalog refresh failed"),
+        ),
+      ).toBe(true);
+
+      // Existing cached catalog is preserved intact: saving a previously cached model still works
+      // without triggering another refresh call.
+      const callsBeforeCachedSave = harness.inspection.sdk.callsTo("providers.models").length;
+      const saved = await harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "pi-cached",
+      });
+      expect(saved).toEqual({ providerId: "pi", model: "pi-cached" });
+      expect(harness.inspection.sdk.callsTo("providers.models").length).toBe(callsBeforeCachedSave);
+    },
+  );
+
+  it.each(["resolve", "reject"] as const)(
+    "aborts an in-flight on-demand refresh cleanly on plugin disposal without mutating state or leaking rejections (%s)",
+    async (lateOutcome) => {
+      const { harness } = await load({}, undefined, {
+        providers: [{ id: "pi", available: true }],
+        models: { pi: [{ id: "pi-initial" }] },
+      });
+
+      const gate = deferred<{
+        providers: { id: string; available: boolean; displayName: string }[];
+        models: never[];
+      }>();
+      harness.inspection.sdk.stub(
+        "providers.models",
+        async ({ providerId }: { providerId?: string } = {}) => {
+          if (providerId === undefined) return gate.promise;
+          return makeModelsResponse(["pi-initial", "pi-late"]);
+        },
+      );
+
+      const pendingCall = harness.behavior.callRpc("set_worker_execution", {
+        providerId: "pi",
+        model: "pi-late",
+      });
+
+      // Let the RPC enter refreshWorkerCatalog and suspend on `gate.promise`.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const signalsBeforeDispose = harness.inspection.realtimeSignals.length;
+      const warningsBeforeDispose = harness.inspection.logEntries.filter(
+        (entry) => entry.level === "warn",
+      ).length;
+
+      // Dispose plugin while refresh is in flight; refresh returns false cleanly,
+      // and the RPC bails out with a disposal error rather than touching stale state.
+      await harness.lifecycle.dispose();
+      await expect(pendingCall).rejects.toThrow(/disposed/i);
+
+      expect(harness.inspection.realtimeSignals.length).toBe(signalsBeforeDispose);
+      expect(
+        harness.inspection.logEntries.filter((entry) => entry.level === "warn").length,
+      ).toBe(warningsBeforeDispose);
+
+      // Settle the orphaned SDK promise after disposal: must not mutate state, log, or leak unhandled rejection.
+      if (lateOutcome === "resolve") {
+        gate.resolve({
+          providers: [{ id: "pi", available: true, displayName: "pi" }],
+          models: [],
+        });
+      } else {
+        gate.reject(new Error("late sdk rejection"));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(harness.inspection.realtimeSignals.length).toBe(signalsBeforeDispose);
+      expect(
+        harness.inspection.logEntries.filter((entry) => entry.level === "warn").length,
+      ).toBe(warningsBeforeDispose);
+    },
+  );
+
+  it("bails out cleanly on disposal during a cross-layer shared-model miss without KV writes or STATE_CHANGED", async () => {
+    const sharedModel = "claude-sonnet-shared";
+    const { bb, harness } = await load(
+      {},
+      undefined,
+      {
+        providers: [
+          { id: "claude-code", available: true },
+          { id: "pi", available: true },
+        ],
+        models: {
+          "claude-code": [{ id: sharedModel }],
+          pi: [{ id: "pi-initial" }],
+        },
+      },
+      {
+        worker: { providerId: "pi", model: "pi-initial" },
+      },
+    );
+
+    const gate = deferred<{
+      providers: { id: string; available: boolean; displayName: string }[];
+      models: never[];
+    }>();
+    harness.inspection.sdk.stub(
+      "providers.models",
+      async ({ providerId }: { providerId?: string } = {}) => {
+        if (providerId === undefined) return gate.promise;
+        return makeModelsResponse(providerId === "pi" ? ["pi-initial", sharedModel] : [sharedModel]);
+      },
+    );
+
+    const kvSetSpy = vi.spyOn(bb.storage.kv, "set");
+    const signalsBefore = harness.inspection.realtimeSignals.length;
+
+    // Cross-layer model-only override: `assertInCatalog({ model: sharedModel })` would NOT throw,
+    // so only the post-refresh disposal guard stops this write from continuing onto a disposed context.
+    const pendingSave = harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { model: sharedModel },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await harness.lifecycle.dispose();
+
+    await expect(pendingSave).rejects.toThrow(/disposed/i);
+    expect(kvSetSpy).not.toHaveBeenCalled();
+    expect(harness.inspection.realtimeSignals.length).toBe(signalsBefore);
+
+    gate.resolve({
+      providers: [
+        { id: "claude-code", available: true, displayName: "claude-code" },
+        { id: "pi", available: true, displayName: "pi" },
+      ],
+      models: [],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(kvSetSpy).not.toHaveBeenCalled();
+    expect(harness.inspection.realtimeSignals.length).toBe(signalsBefore);
+  });
+
+  it("refreshes the catalog on demand inside retryOnFallback when a fallback provider recovers before retry", async () => {
+    const dynamicCatalog: ProviderCatalogFixture = {
+      providers: [
+        { id: "pi", available: true },
+        { id: "acp-antigravity", available: false },
+      ],
+      models: {
+        pi: [{ id: "pi-fast" }],
+        "acp-antigravity": [{ id: "claude-sonnet-5-5" }],
+      },
+    };
+    const { harness } = await load({}, undefined, dynamicCatalog, {
+      worker: {
+        providerId: "pi",
+        model: "pi-fast",
+        presets: {
+          review: {
+            providerId: "pi",
+            model: "pi-fast",
+            fallback: { providerId: "acp-antigravity", model: "claude-sonnet-5-5" },
+          },
+        },
+      },
+    });
+    await enable(harness);
+
+    // Primary spawn fails, and before retry the previously unavailable fallback provider comes online.
+    spawned = [];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      const record = args as unknown as Record<string, unknown>;
+      spawned.push(record);
+      if (record.providerId === "pi") {
+        dynamicCatalog.providers![1]!.available = true;
+        throw new Error("primary provider 503");
+      }
+      return makeThreadResponse({ id: WORKER, parentThreadId: THREAD });
+    });
+
+    const result = await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Review with recovered fallback", preset: "review", waitForResult: true },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    expect(String(result)).toContain("Re-delegated the same brief");
+    expect(spawned).toHaveLength(2);
+    expect(spawned[0]).toMatchObject({ providerId: "pi", model: "pi-fast" });
+    expect(spawned[1]).toMatchObject({
+      providerId: "acp-antigravity",
+      model: "claude-sonnet-5-5",
+    });
+  });
+
+  it("detects a provider flipping from unavailable to available on demand, clears unavailableProviders, and publishes STATE_CHANGED", async () => {
+    const dynamicCatalog: ProviderCatalogFixture = {
+      providers: [
+        { id: "pi", available: true },
+        { id: "codex", available: false },
+      ],
+      models: {
+        pi: [{ id: "pi-fast" }],
+        codex: [{ id: "gpt-5.4" }],
+      },
+    };
+    const { harness } = await load({ workerModelPolicy: "flexible" }, undefined, dynamicCatalog);
+    await enable(harness);
+
+    // While unavailable, saving fails with the unavailable-provider error (and triggers no spurious publish).
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "codex",
+        model: "gpt-5.4",
+      }),
+    ).rejects.toThrow(/Worker provider "codex" is currently unavailable/);
+
+    // Flip `codex` to available at runtime.
+    dynamicCatalog.providers![1]!.available = true;
+    const signalsBefore = harness.inspection.realtimeSignals.filter(
+      (signal) => signal.channel === "orchestrator-state",
+    ).length;
+
+    const saved = await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "codex",
+      model: "gpt-5.4",
+    });
+    expect(saved).toEqual({ providerId: "codex", model: "gpt-5.4" });
+
+    // Both the catalog refresh (fingerprint changed) and the save publish STATE_CHANGED.
+    const signalsAfter = harness.inspection.realtimeSignals.filter(
+      (signal) => signal.channel === "orchestrator-state",
+    ).length;
+    expect(signalsAfter - signalsBefore).toBeGreaterThanOrEqual(2);
+    expect(
+      harness.inspection.logEntries.some(
+        (entry) => entry.level === "info" && entry.message.includes("worker-catalog refreshed"),
+      ),
+    ).toBe(true);
+
+    // Subsequent delegation on `codex` succeeds without hitting unavailableProviders.
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Run on newly available codex", provider: "codex", model: "gpt-5.4", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ providerId: "codex", model: "gpt-5.4" });
+  });
+
+  it("refreshes on cross-layer model-only merge misses (project override and delegation call) and on scope --project CLI", async () => {
+    const sharedProjectModel = "claude-sonnet-cross-project";
+    const sharedCallModel = "claude-sonnet-cross-call";
+    const dynamicCatalog: ProviderCatalogFixture = {
+      providers: [
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits"] },
+        },
+        {
+          id: "pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      models: {
+        "claude-code": [{ id: sharedProjectModel }, { id: sharedCallModel }],
+        pi: [{ id: "pi-base" }],
+      },
+    };
+    const { harness } = await load(
+      { workerModelPolicy: "flexible" },
+      undefined,
+      dynamicCatalog,
+      {
+        worker: { providerId: "pi", model: "pi-base", permissionMode: "full" },
+      },
+    );
+    await enable(harness);
+
+    // 1. Cross-layer project model-only override: `sharedProjectModel` is already in `catalog.models`
+    //    (via `claude-code`), so `isCatalogMiss(execution)` is false, while `isCatalogMiss(mergedPrimary.exec)`
+    //    for `{ providerId: "pi", model: sharedProjectModel }` is true. Adding it to `pi` must refresh
+    //    before `effectivePrimaryExecution` + permission validation (otherwise reconciling to `claude-code`
+    //    would reject inherited `permissionMode: "full"`).
+    dynamicCatalog.models!.pi!.push({ id: sharedProjectModel });
+    const callsBeforeProject = harness.inspection.sdk.callsTo("providers.models").length;
+    await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: { model: sharedProjectModel },
+    });
+    expect(harness.inspection.sdk.callsTo("providers.models").length).toBeGreaterThan(
+      callsBeforeProject,
+    );
+
+    // 2. Cross-layer delegation model-only call: project inherits global provider `pi`, call names only
+    //    `model: sharedCallModel` (already on `claude-code`, newly added to `pi`). `isCatalogMiss(rawCallPair)`
+    //    is false, while `isCatalogMiss(mergedPrimary.exec)` is true -> must refresh and spawn on `pi`.
+    dynamicCatalog.models!.pi!.push({ id: sharedCallModel });
+    const callsBeforeDelegate = harness.inspection.sdk.callsTo("providers.models").length;
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Cross-layer call model", model: sharedCallModel, waitForResult: false },
+      { threadId: THREAD, projectId: "proj_call" },
+    );
+    expect(harness.inspection.sdk.callsTo("providers.models").length).toBeGreaterThan(
+      callsBeforeDelegate,
+    );
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ providerId: "pi", model: sharedCallModel });
+
+    // 3. `scope --project --worker-provider pi --worker-model ...` CLI refreshes on a newly added model.
+    dynamicCatalog.models!.pi!.push({ id: "pi-added-scope-cli" });
+    const scopeCli = await harness.behavior.runCli([
+      "scope",
+      "--project",
+      "proj_2",
+      "--worker-provider",
+      "pi",
+      "--worker-model",
+      "pi-added-scope-cli",
+      "--json",
+    ]);
+    expect(scopeCli.exitCode).toBe(0);
+    expect(JSON.parse(scopeCli.stdout) as { worker?: string }).toMatchObject({
+      worker: expect.stringContaining("pi-added-scope-cli"),
+    });
+  });
+
+});
+
+describe("multi-fallback chains, model rotation, async fallback, and CLI", () => {
+  const MULTI_CATALOG: ProviderCatalogFixture = {
+    providers: [
+      {
+        id: "claude-code",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+      },
+      {
+        id: "codex",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+      },
+      {
+        id: "pi",
+        available: true,
+        capabilities: { permissionModes: ["full"] },
+      },
+      {
+        id: "acp-omp",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+      },
+      {
+        id: "offline",
+        available: false,
+      },
+    ],
+    models: {
+      "claude-code": [
+        { id: "claude-opus-5-5" },
+        { id: "claude-sonnet-5-5" },
+        { id: "claude-haiku-4-5-20251001" },
+      ],
+      codex: [{ id: "gpt-5.4" }, { id: "gpt-5.4-mini" }],
+      pi: [{ id: "pi-fast" }, { id: "pi-deep" }],
+      "acp-omp": [
+        { id: "command-code/deepseek/deepseek-v4.1-flash-fast" },
+        { id: "command-code/qwen/qwen-3-coder" },
+      ],
+    },
+  };
+
+  it("validates and canonically stores 0, 1, 2..5 fallbacks, rejects >5, and preserves modelRotation across global and project scopes", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+
+    // 1. 0 fallbacks omits both `fallback` and `fallbacks`.
+    const zero = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [],
+    })) as Record<string, unknown>;
+    expect(zero.fallback).toBeUndefined();
+    expect(zero.fallbacks).toBeUndefined();
+
+    // 2. 1 fallback stores `{ fallback }` and omits `fallbacks`.
+    const one = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+    })) as Record<string, unknown>;
+    expect(one.fallback).toEqual({ providerId: "codex", model: "gpt-5.4" });
+    expect(one.fallbacks).toBeUndefined();
+
+    // 3. 2..5 fallbacks store both `fallback: list[0]` and `fallbacks: list`, plus `modelRotation`.
+    const fiveList = [
+      { providerId: "codex", model: "gpt-5.4" },
+      { providerId: "claude-code", model: "claude-sonnet-5-5" },
+      { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      { providerId: "codex", model: "gpt-5.4-mini" },
+      { providerId: "pi", model: "pi-fast", permissionMode: "full" as const },
+    ];
+    const five = (await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: fiveList,
+      modelRotation: "round-robin",
+      presets: {
+        review: {
+          providerId: "claude-code",
+          model: "claude-sonnet-5-5",
+          fallbacks: [
+            { providerId: "codex", model: "gpt-5.4" },
+            { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+          ],
+          modelRotation: "sequential",
+        },
+      },
+    })) as Record<string, unknown>;
+    expect(five.fallback).toEqual(fiveList[0]);
+    expect(five.fallbacks).toEqual(fiveList);
+    expect(five.modelRotation).toBe("round-robin");
+    expect(
+      (five.presets as Record<string, Record<string, unknown>>).review,
+    ).toMatchObject({
+      fallback: { providerId: "codex", model: "gpt-5.4" },
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "sequential",
+    });
+
+    // 4. Rejects >5 fallbacks at worker level and preset level.
+    const sixList = [...fiveList, { providerId: "acp-omp", model: "command-code/qwen/qwen-3-coder" }];
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallbacks: sixList,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        presets: {
+          build: {
+            providerId: "claude-code",
+            model: "claude-opus-5-5",
+            fallbacks: sixList,
+          },
+        },
+      }),
+    ).rejects.toThrow();
+
+    // 5. Rejects invalid permissionMode or unknown model on later entries in the fallback chain.
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "codex", model: "gpt-5.4" },
+          { providerId: "pi", model: "pi-fast", permissionMode: "accept-edits" },
+        ],
+      }),
+    ).rejects.toThrow(/Provider "pi" does not support permission mode "accept-edits"/);
+
+    // 6. Project scope inherits global fallbacks & rotation when omitted, and can override
+    //    `modelRotation` back to `"sequential"` without stripping it.
+    const inherited = (await harness.behavior.callRpc("get_project_worker", {
+      projectId: "proj_1",
+    })) as { own: Record<string, unknown>; effective: Record<string, unknown> };
+    expect(inherited.effective.fallbacks).toEqual(fiveList);
+    expect(inherited.effective.modelRotation).toBe("round-robin");
+
+    const overridden = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_1",
+      config: {
+        modelRotation: "sequential",
+        fallbacks: [
+          { providerId: "codex", model: "gpt-5.4-mini" },
+          { providerId: "pi", model: "pi-deep", permissionMode: "full" },
+        ],
+      },
+    })) as { own: Record<string, unknown>; effective: Record<string, unknown> };
+    expect(overridden.own.modelRotation).toBe("sequential");
+    expect(overridden.effective.modelRotation).toBe("sequential");
+    expect(overridden.effective.fallbacks).toEqual([
+      { providerId: "codex", model: "gpt-5.4-mini" },
+      { providerId: "pi", model: "pi-deep", permissionMode: "full" },
+    ]);
+
+    // 7. Complete single fallback on project replaces global multi-fallback chain.
+    const singleReplace = (await harness.behavior.callRpc("set_project_worker", {
+      projectId: "proj_2",
+      config: {
+        fallback: { providerId: "codex", model: "gpt-5.4" },
+      },
+    })) as { own: Record<string, unknown>; effective: Record<string, unknown> };
+    expect(singleReplace.effective.fallback).toEqual({ providerId: "codex", model: "gpt-5.4" });
+    expect(singleReplace.effective.fallbacks).toBeUndefined();
+  });
+
+  it("surfaces unavailable-pair warnings across all entries in worker and preset fallback chains", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG, {
+      worker: {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "codex", model: "gpt-5.4" },
+          { providerId: "offline", model: "offline/m1" },
+        ],
+        presets: {
+          review: {
+            providerId: "claude-code",
+            model: "claude-sonnet-5-5",
+            fallbacks: [
+              { providerId: "codex", model: "gpt-5.4-mini" },
+              { providerId: "offline", model: "offline/m2" },
+            ],
+          },
+        },
+      },
+    });
+    const read = await harness.behavior.runCli(["worker"]);
+    expect(read.exitCode).toBe(0);
+    expect(read.stderr).toContain('worker fallback: "offline/offline/m1"');
+    expect(read.stderr).toContain('preset "review" fallback: "offline/offline/m2"');
+  });
+
+  it("walks a 3+ model sync fallback chain, skips unavailable/incompatible intermediate candidates, calls threads.stop before retry, and marks superseded workers", async () => {
+    const { harness } = await load(
+      { workerModelPolicy: "flexible" },
+      undefined,
+      MULTI_CATALOG,
+      {
+        worker: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          permissionMode: "auto",
+          fallbacks: [
+            { providerId: "offline", model: "offline/m1" }, // unavailable -> skipped
+            { providerId: "pi", model: "pi-fast" }, // incompatible with auto -> skipped
+            { providerId: "codex", model: "gpt-5.4" }, // runs and errors -> stopped & superseded
+            { providerId: "claude-code", model: "claude-haiku-4-5-20251001" }, // succeeds!
+          ],
+        },
+      },
+    );
+    await enable(harness);
+
+    const stoppedIds: string[] = [];
+    harness.inspection.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => {
+      stoppedIds.push(threadId);
+      return { stopped: true };
+    });
+
+    let spawnIdx = 0;
+    const spawnedIds = ["w_primary", "w_codex", "w_haiku"];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: spawnedIds[spawnIdx++]!,
+        parentThreadId: THREAD,
+        environmentId: "env_shared",
+      });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "w_haiku" ? "idle" : "error",
+      }),
+    );
+    harness.inspection.sdk.stub("threads.output", async ({ threadId }) => ({
+      output: threadId === "w_haiku" ? "Completed by haiku" : "boom",
+    }));
+
+    const result = String(
+      await harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Solve multi-hop unit" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    );
+
+    expect(spawned).toHaveLength(3);
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-opus-5-5",
+      "gpt-5.4",
+      "claude-haiku-4-5-20251001",
+    ]);
+    // Both errored workers were stopped before spawning their replacement.
+    expect(stoppedIds).toEqual(["w_primary", "w_codex"]);
+    expect(result).toContain("w_primary failed");
+    expect(result).toContain("w_codex failed");
+    expect(result).toContain("w_haiku");
+    expect(result).toContain("Completed by haiku");
+
+    const state = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    expect(state.unreviewed).toBe(1);
+    expect(state.delegations.find((d) => d.threadId === "w_primary")?.supersededBy).toBe("w_codex");
+    expect(state.delegations.find((d) => d.threadId === "w_codex")?.supersededBy).toBe("w_haiku");
+    expect(state.delegations.find((d) => d.threadId === "w_haiku")?.supersededBy).toBeUndefined();
+  });
+
+  it("stops retrying when the shared timeout deadline is exhausted", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+    });
+    await enable(harness);
+
+    let fakeNow = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      harness.inspection.sdk.stub("threads.spawn", async (args) => {
+        spawned.push(args as unknown as Record<string, unknown>);
+        return makeThreadResponse({ id: "w_slow_error", parentThreadId: THREAD });
+      });
+      harness.inspection.sdk.stub("threads.wait", async () => {
+        // Primary spends the entire 10s shared budget before erroring.
+        fakeNow += 15_000;
+        throw new Error("will not reach idle");
+      });
+      harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+        makeThreadResponse({ id: threadId, status: "error" }),
+      );
+
+      const result = String(
+        await harness.behavior.callAgentTool(
+          DELEGATE_TOOL,
+          { task: "Slow failure", timeoutSeconds: 10 },
+          { threadId: THREAD, projectId: "proj_1" },
+        ),
+      );
+
+      expect(spawned).toHaveLength(1);
+      expect(result).toContain("Shared timeout");
+      expect(result).toContain("w_slow_error");
+      expect(result).toContain("was not superseded");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("does not retry further fallbacks on WorkerBudgetError or StateWriteError", async () => {
+    const { harness } = await load({ maxParallelWorkers: 1 }, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+    });
+    await enable(harness);
+
+    // Occupy the single parallel slot.
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: "w_busy", parentThreadId: THREAD, status: "active" });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "w_busy" ? "active" : "idle",
+      }),
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Occupier", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    // Second delegation hits WorkerBudgetError and must NOT try any fallback.
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Blocked by budget", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(/caps parallel workers at 1/);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it("rotates across [primary, fb1, fb2] in parallel under round-robin, honors explicit model overrides, and isolates cursors per project and preset", async () => {
+    const { harness } = await load(
+      { workerModelPolicy: "flexible", maxParallelWorkers: 0, maxDelegationsPerTurn: 0 },
+      undefined,
+      MULTI_CATALOG,
+    );
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "round-robin",
+      presets: {
+        research: {
+          providerId: "claude-code",
+          model: "claude-sonnet-5-5",
+          fallbacks: [{ providerId: "codex", model: "gpt-5.4-mini" }],
+          modelRotation: "round-robin",
+        },
+      },
+    });
+    await enable(harness);
+
+    let seq = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: `w_rr_${++seq}`, parentThreadId: THREAD });
+    });
+
+    // 4 concurrent parallel fan-out delegations get consecutive indices 0, 1, 2, 0.
+    await Promise.all([
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Parallel 1", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Parallel 2", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Parallel 3", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Parallel 4", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ]);
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-opus-5-5",
+      "gpt-5.4",
+      "claude-haiku-4-5-20251001",
+      "claude-opus-5-5",
+    ]);
+
+    // Explicit model override disables primary rotation and honors caller's choice.
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      {
+        task: "Pinned model call",
+        provider: "claude-code",
+        model: "claude-sonnet-5-5",
+        waitForResult: false,
+      },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-sonnet-5-5"]);
+
+    // Preset cursor is isolated from default cursor, and proj_2 cursor is isolated from proj_1.
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Research 1", preset: "research", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Research 2", preset: "research", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Proj 2 call 1", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_2" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-sonnet-5-5",
+      "gpt-5.4-mini",
+      "claude-opus-5-5",
+    ]);
+  });
+
+  it("round-robin-fallbacks keeps primary first without advancing cursor on success, and lazily rotates fallbacks on failure", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "round-robin-fallbacks",
+    });
+    await enable(harness);
+
+    let seq = 0;
+    let failPrimary = false;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: `w_rrf_${++seq}`,
+        parentThreadId: THREAD,
+      });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+      const idx = Number(threadId.replace("w_rrf_", ""));
+      const isPrimaryAttempt = failPrimary && idx % 2 === 0;
+      return makeThreadResponse({
+        id: threadId,
+        status: isPrimaryAttempt ? "error" : "idle",
+      });
+    });
+
+    // Call 1: primary succeeds (id w_rrf_1) -> fallback cursor must NOT advance.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Healthy primary" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5"]);
+
+    // Call 2: primary fails (id w_rrf_2) -> rotates from index 0 -> tries gpt-5.4 first.
+    failPrimary = true;
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Failing primary 1" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5", "gpt-5.4"]);
+
+    // Call 3: primary fails (id w_rrf_4) -> rotates from index 1 -> tries haiku first!
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Failing primary 2" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-opus-5-5",
+      "claude-haiku-4-5-20251001",
+    ]);
+  });
+
+  it("handles automatic async fallback (waitForResult: false): immediate spawn error, multi-hop thread.failed with stop + same env reuse, duplicate event idempotency, and exhaustion", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+    });
+    await enable(harness);
+
+    const stoppedIds: string[] = [];
+    harness.inspection.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => {
+      stoppedIds.push(threadId);
+      return { stopped: true };
+    });
+
+    // Scenario A: multi-hop async fallback chain via thread.failed + duplicate event idempotency.
+    let seq = 0;
+    const ids = ["w_async_1", "w_async_2", "w_async_3"];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: ids[seq++]!,
+        parentThreadId: THREAD,
+        environmentId: "env_wt_async",
+      });
+    });
+
+    const initialMsg = String(
+      await harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Async multi-hop work", workspace: "worktree", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    );
+    expect(initialMsg).toContain("Automatic fallback is active (2 fallbacks remaining");
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.model).toBe("claude-opus-5-5");
+
+    // Emit duplicate thread.failed events synchronously for w_async_1 -> only ONE fallback spawns!
+    void harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_async_1", status: "error" }),
+      error: "503 overloaded",
+    });
+    void harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_async_1", status: "error" }),
+      error: "503 overloaded duplicate",
+    });
+    await SETTLE_WAIT();
+
+    expect(spawned).toHaveLength(2);
+    expect(stoppedIds).toEqual(["w_async_1"]);
+    expect(spawned[1]).toMatchObject({
+      providerId: "codex",
+      model: "gpt-5.4",
+      environment: { type: "reuse", environmentId: "env_wt_async" },
+    });
+
+    // Now w_async_2 fails -> spawns w_async_3 on haiku in the same worktree environment.
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_async_2", status: "error" }),
+      error: "codex timeout",
+    });
+    await SETTLE_WAIT();
+
+    expect(spawned).toHaveLength(3);
+    expect(stoppedIds).toEqual(["w_async_1", "w_async_2"]);
+    expect(spawned[2]).toMatchObject({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+      environment: { type: "reuse", environmentId: "env_wt_async" },
+    });
+
+    // w_async_3 settles idle -> only w_async_3 owes a verdict.
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "w_async_3", status: "idle" }),
+      lastAssistantText: "done",
+    });
+    await SETTLE_WAIT();
+
+    const state = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    expect(state.delegations.find((d) => d.threadId === "w_async_1")?.supersededBy).toBe("w_async_2");
+    expect(state.delegations.find((d) => d.threadId === "w_async_2")?.supersededBy).toBe("w_async_3");
+    expect(state.unreviewed).toBe(1);
+
+    // Scenario B: immediate spawn failure on primary under waitForResult: false -> starts on fb1,
+    // then fb1 fails and fb2 fails to spawn -> exhaustion leaves fb1 un-superseded with combined failure.
+    spawned = [];
+    let spawnAttempt = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      spawnAttempt += 1;
+      if (spawnAttempt === 1) throw new Error("primary 503");
+      if (spawnAttempt === 2) {
+        return makeThreadResponse({ id: "w_imm_fb1", parentThreadId: THREAD });
+      }
+      throw new Error("fb2 503");
+    });
+
+    const startedOnFallback = String(
+      await harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Immediate spawn fail", waitForResult: false },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    );
+    expect(startedOnFallback).toContain("Started on fallback `gpt-5.4` as worker w_imm_fb1");
+    expect(startedOnFallback).toContain("1 fallback remaining");
+
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_imm_fb1", status: "error" }),
+      error: "fb1 crashed",
+    });
+    await SETTLE_WAIT();
+
+    const afterExhaust = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    const exhaustedDelegation = afterExhaust.delegations.find((d) => d.threadId === "w_imm_fb1");
+    expect(exhaustedDelegation?.supersededBy).toBeUndefined();
+    expect(exhaustedDelegation?.status).toBe("error");
+    expect(exhaustedDelegation?.failure).toContain("fb1 crashed");
+    expect(exhaustedDelegation?.failure).toContain("Automatic fallback exhausted");
+  });
+
+  it("cleans up async fallback registration on thread.idle and falls back along the rotated ring under round-robin", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "round-robin",
+    });
+    await enable(harness);
+
+    // Call 1 (async): starts on opus (index 0), settles idle -> cleans up async fallback map.
+    let seq = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: `w_ring_${++seq}`, parentThreadId: THREAD });
+    });
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Ring call 1", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "w_ring_1", status: "idle" }),
+      lastAssistantText: "ok",
+    });
+    await SETTLE_WAIT();
+    // A spurious late thread.failed after idle must NOT spawn any fallback.
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_ring_1", status: "error" }),
+      error: "late spurious event",
+    });
+    await SETTLE_WAIT();
+    expect(spawned).toHaveLength(1);
+
+    // Call 2 (sync): rotated ring starts at index 1 -> [gpt-5.4, haiku, opus].
+    // gpt-5.4 errors, haiku errors, opus succeeds!
+    spawned = [];
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "w_ring_4" ? "idle" : "error",
+      }),
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Ring call 2" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual([
+      "gpt-5.4",
+      "claude-haiku-4-5-20251001",
+      "claude-opus-5-5",
+    ]);
+    expect(spawned.map((s) => s.title)).toEqual([
+      "Ring call 2",
+      "Ring call 2 (fallback)",
+      "Ring call 2 (retry)",
+    ]);
+  });
+
+  it("supports CLI --add-fallback, --remove-fallback, --rotation, --clear-rotation, conflict checks, and formatted output", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await enable(harness);
+
+    // Set primary + first fallback.
+    const init = await harness.behavior.runCli([
+      "worker",
+      "--provider",
+      "claude-code",
+      "--model",
+      "claude-opus-5-5",
+      "--fallback-provider",
+      "codex",
+      "--fallback-model",
+      "gpt-5.4",
+    ]);
+    expect(init.exitCode).toBe(0);
+    expect(init.stdout).toContain("A failed worker is retried on: provider codex, model gpt-5.4");
+
+    // Append second fallback via --add-fallback.
+    const added2 = await harness.behavior.runCli([
+      "worker",
+      "--add-fallback",
+      "--fallback-provider",
+      "claude-code",
+      "--fallback-model",
+      "claude-haiku-4-5-20251001",
+      "--rotation",
+      "round-robin",
+    ]);
+    expect(added2.exitCode).toBe(0);
+    expect(added2.stdout).toContain("Fallback chain (2):");
+    expect(added2.stdout).toContain("1. provider codex, model gpt-5.4");
+    expect(added2.stdout).toContain("2. provider claude-code, model claude-haiku-4-5-20251001");
+    expect(added2.stdout).toContain("Model rotation: round-robin");
+
+    // status output also displays multi-fallback chain and rotation mode.
+    const statusRes = await harness.behavior.runCli(["status", "--thread", THREAD]);
+    expect(statusRes.exitCode).toBe(0);
+    expect(statusRes.stdout).toContain("Fallback chain (2):");
+    expect(statusRes.stdout).toContain("Model rotation: round-robin");
+
+    // Add 3 more fallbacks to hit MAX_FALLBACKS (5), then verify 6th fails.
+    for (const [provider, model] of [
+      ["claude-code", "claude-sonnet-5-5"],
+      ["codex", "gpt-5.4-mini"],
+      ["pi", "pi-fast"],
+    ] as const) {
+      const res = await harness.behavior.runCli([
+        "worker",
+        "--add-fallback",
+        "--fallback-provider",
+        provider,
+        "--fallback-model",
+        model,
+      ]);
+      expect(res.exitCode).toBe(0);
+    }
+    const overflow = await harness.behavior.runCli([
+      "worker",
+      "--add-fallback",
+      "--fallback-provider",
+      "pi",
+      "--fallback-model",
+      "pi-deep",
+    ]);
+    expect(overflow.exitCode).toBe(1);
+    expect(overflow.stderr).toContain("maximum of 5 fallbacks");
+
+    // Remove fallback at invalid or out-of-range indices fails cleanly.
+    for (const bad of ["0", "-1", "abc", "6"]) {
+      const res = await harness.behavior.runCli(["worker", "--remove-fallback", bad]);
+      expect(res.exitCode).toBe(1);
+    }
+
+    // Remove fallback #2 (haiku) and verify JSON shape.
+    const removed = await harness.behavior.runCli(["worker", "--remove-fallback", "2", "--json"]);
+    expect(removed.exitCode).toBe(0);
+    const afterRemove = JSON.parse(removed.stdout) as { fallbacks?: Array<{ model?: string }> };
+    expect(afterRemove.fallbacks?.map((f) => f.model)).toEqual([
+      "gpt-5.4",
+      "claude-sonnet-5-5",
+      "gpt-5.4-mini",
+      "pi-fast",
+    ]);
+
+    // Clear rotation override.
+    const clearedRot = await harness.behavior.runCli(["worker", "--clear-rotation", "--json"]);
+    expect(clearedRot.exitCode).toBe(0);
+    expect(JSON.parse(clearedRot.stdout)).not.toHaveProperty("modelRotation");
+
+    // Preset fallback chain + rotation via CLI.
+    const presetAdd1 = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--add-fallback",
+      "--fallback-provider",
+      "codex",
+      "--fallback-model",
+      "gpt-5.4",
+      "--rotation",
+      "round-robin-fallbacks",
+    ]);
+    expect(presetAdd1.exitCode).toBe(0);
+    const presetAdd2 = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--add-fallback",
+      "--fallback-provider",
+      "claude-code",
+      "--fallback-model",
+      "claude-haiku-4-5-20251001",
+    ]);
+    expect(presetAdd2.exitCode).toBe(0);
+    expect(presetAdd2.stdout).toContain("preset review: fallbacks [");
+    expect(presetAdd2.stdout).toContain("rotation round-robin-fallbacks");
+
+    // Removing one fallback collapses 2 -> 1 canonically on the preset.
+    const presetRemove = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "review",
+      "--remove-fallback",
+      "1",
+      "--json",
+    ]);
+    expect(presetRemove.exitCode).toBe(0);
+    const presetJson = JSON.parse(presetRemove.stdout) as {
+      presets?: { review?: Record<string, unknown> };
+    };
+    expect(presetJson.presets?.review?.fallback).toEqual({
+      providerId: "claude-code",
+      model: "claude-haiku-4-5-20251001",
+    });
+    expect(presetJson.presets?.review?.fallbacks).toBeUndefined();
+
+    // Conflicting flag combinations are rejected.
+    const conflicts: string[][] = [
+      ["worker", "--clear-fallback", "--add-fallback", "--fallback-provider", "pi", "--fallback-model", "pi-fast"],
+      ["worker", "--clear-fallback", "--remove-fallback", "1"],
+      ["worker", "--add-fallback", "--remove-fallback", "1"],
+      ["worker", "--remove-fallback", "1", "--fallback-provider", "pi", "--fallback-model", "pi-fast"],
+      ["worker", "--rotation", "round-robin", "--clear-rotation"],
+      ["worker", "--clear", "--rotation", "round-robin"],
+      ["worker", "--clear-all", "--clear-rotation"],
+      ["worker", "--clear-preset", "review", "--rotation", "sequential"],
+    ];
+    for (const args of conflicts) {
+      const res = await harness.behavior.runCli(args);
+      expect(res.exitCode).toBe(1);
+    }
+
+    // Explicit preset `sequential` override under global `round-robin` is shown in CLI output.
+    const globalRR = await harness.behavior.runCli([
+      "worker",
+      "--rotation",
+      "round-robin",
+    ]);
+    expect(globalRR.exitCode).toBe(0);
+    const presetSeq = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "build",
+      "--model",
+      "claude-sonnet-5-5",
+      "--provider",
+      "claude-code",
+      "--rotation",
+      "sequential",
+    ]);
+    expect(presetSeq.exitCode).toBe(0);
+    expect(presetSeq.stdout).toContain("Model rotation: round-robin");
+    expect(presetSeq.stdout).toContain("preset build:");
+    expect(presetSeq.stdout).toContain("rotation sequential");
+  });
+
+  it("stops async fallback immediately on post-spawn supersededBy KV write failure without spawning a second concurrent worker or overwriting w1 with exhaustion", async () => {
+    const { harness, bb } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+    });
+    await enable(harness);
+
+    let seq = 0;
+    const ids = ["w_sup_1", "w_sup_2", "w_sup_3"];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: ids[seq++]!,
+        parentThreadId: THREAD,
+        environmentId: "env_sup_wt",
+      });
+    });
+
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Superseded write fail test", workspace: "worktree", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(1);
+
+    let failSupersededWrite = true;
+    const realSet = bb.storage.kv.set.bind(bb.storage.kv);
+    vi.spyOn(bb.storage.kv, "set").mockImplementation(async (key: string, value: unknown) => {
+      if (
+        failSupersededWrite &&
+        key === "state" &&
+        JSON.stringify(value).includes('"supersededBy":"w_sup_2"')
+      ) {
+        throw new Error("transient kv timeout");
+      }
+      return realSet(key, value);
+    });
+
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_sup_1", status: "error" }),
+      error: "primary 503",
+    });
+    await SETTLE_WAIT();
+
+    // Must NOT spawn w_sup_3 concurrently on the same worktree!
+    expect(spawned).toHaveLength(2);
+    expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5", "gpt-5.4"]);
+
+    const state = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    const w1 = state.delegations.find((d) => d.threadId === "w_sup_1");
+    expect(w1?.status).toBe("error");
+    expect(w1?.supersededBy).toBeUndefined();
+    expect(w1?.failure).toBe("primary 503");
+    expect(w1?.failure).not.toContain("Automatic fallback exhausted");
+    expect(state.delegations.find((d) => d.threadId === "w_sup_2")).toBeDefined();
+
+    // Multi-hop registration for live w_sup_2 was already wired on spawn, so if w_sup_2
+    // later fails (once KV recovers), w_sup_3 still spawns cleanly.
+    failSupersededWrite = false;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_sup_2", status: "error" }),
+      error: "codex failed too",
+    });
+    await SETTLE_WAIT();
+
+    expect(spawned).toHaveLength(3);
+    expect(spawned[2]!.model).toBe("claude-haiku-4-5-20251001");
+  });
+
+  it("handles fast thread.failed and thread.idle firing synchronously during recordSpawned() KV write without dropping fallback or leaking asyncFallbacks", async () => {
+    const { harness, bb } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+    });
+    await enable(harness);
+
+    let seq = 0;
+    const ids = ["w_fast_1", "w_fast_2", "w_fast_3", "w_fast_idle"];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({
+        id: ids[seq++]!,
+        parentThreadId: THREAD,
+      });
+    });
+
+    const firedDuringRecord = new Set<string>();
+    const realSet = bb.storage.kv.set.bind(bb.storage.kv);
+    vi.spyOn(bb.storage.kv, "set").mockImplementation(async (key: string, value: unknown) => {
+      if (key === "state") {
+        const serialized = JSON.stringify(value);
+        if (serialized.includes('"threadId":"w_fast_1"') && !firedDuringRecord.has("w_fast_1")) {
+          firedDuringRecord.add("w_fast_1");
+          void harness.behavior.emitThreadEvent("thread.failed", {
+            thread: makeThreadResponse({ id: "w_fast_1", status: "error" }),
+            error: "instant fail 1",
+          });
+        } else if (serialized.includes('"threadId":"w_fast_2"') && !firedDuringRecord.has("w_fast_2")) {
+          firedDuringRecord.add("w_fast_2");
+          void harness.behavior.emitThreadEvent("thread.failed", {
+            thread: makeThreadResponse({ id: "w_fast_2", status: "error" }),
+            error: "instant fail 2",
+          });
+        } else if (serialized.includes('"threadId":"w_fast_idle"') && !firedDuringRecord.has("w_fast_idle")) {
+          firedDuringRecord.add("w_fast_idle");
+          void harness.behavior.emitThreadEvent("thread.idle", {
+            thread: makeThreadResponse({ id: "w_fast_idle", status: "idle" }),
+            lastAssistantText: "instant done",
+          });
+        }
+      }
+      return realSet(key, value);
+    });
+
+    // Multi-hop fast failures during recordSpawned() must trigger full chain w_fast_1 -> w_fast_2 -> w_fast_3.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Fast failing async unit", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await SETTLE_WAIT();
+
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-opus-5-5",
+      "gpt-5.4",
+      "claude-haiku-4-5-20251001",
+    ]);
+    const state = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    expect(state.delegations.find((d) => d.threadId === "w_fast_1")?.supersededBy).toBe("w_fast_2");
+    expect(state.delegations.find((d) => d.threadId === "w_fast_2")?.supersededBy).toBe("w_fast_3");
+
+    // Fast thread.idle during recordSpawned() must NOT leak a zombie asyncFallbacks entry.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Fast idle async unit", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await SETTLE_WAIT();
+    const countBeforeLateFail = spawned.length;
+
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_fast_idle", status: "error" }),
+      error: "spurious late fail after fast idle",
+    });
+    await SETTLE_WAIT();
+    expect(spawned).toHaveLength(countBeforeLateFail);
+  });
+
+  it("guards in-flight handleAsyncFallback against racing thread.idle, thread.deleted, thread.archived, late duplicate thread.failed, and archives superseded worker under archive-all", async () => {
+    const { harness } = await load({ workerRetention: "archive-all" }, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+    });
+    await enable(harness);
+
+    const archivedIds: string[] = [];
+    harness.inspection.sdk.stub("threads.archive", async ({ threadId }: { threadId: string }) => {
+      archivedIds.push(threadId);
+      return { archived: true };
+    });
+
+    let seq = 0;
+    const ids = ["w_idle_race", "w_idle_race_fb", "w_del_race", "w_arch_race"];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: ids[seq++]!, parentThreadId: THREAD });
+    });
+
+    harness.inspection.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => {
+      if (threadId === "w_idle_race") {
+        // Simulate thread.idle racing while handleAsyncFallback awaits threads.stop.
+        void harness.behavior.emitThreadEvent("thread.idle", {
+          thread: makeThreadResponse({ id: "w_idle_race", status: "idle" }),
+          lastAssistantText: "stopped",
+        });
+      } else if (threadId === "w_del_race") {
+        // Simulate user deleting worker while handleAsyncFallback awaits threads.stop.
+        void harness.behavior.emitThreadEvent("thread.deleted", {
+          thread: makeThreadResponse({ id: "w_del_race", status: "error" }),
+        });
+      } else if (threadId === "w_arch_race") {
+        // Simulate user archiving worker while handleAsyncFallback awaits threads.stop.
+        void harness.behavior.emitThreadEvent("thread.archived", {
+          thread: makeThreadResponse({ id: "w_arch_race", status: "error" }),
+        });
+      }
+      return { stopped: true };
+    });
+
+    // Scenario A: thread.idle race during threads.stop + archive-all + late duplicate thread.failed.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Idle race unit", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_idle_race", status: "error" }),
+      error: "initial provider error",
+    });
+    await SETTLE_WAIT();
+
+    expect(spawned).toHaveLength(2);
+    expect(archivedIds).toContain("w_idle_race");
+
+    // Late duplicate thread.failed on already-superseded w_idle_race must not clobber failure or nudge.
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_idle_race", status: "error" }),
+      error: "late duplicate error",
+    });
+    await SETTLE_WAIT();
+
+    const afterIdleRace = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    const wIdle = afterIdleRace.delegations.find((d) => d.threadId === "w_idle_race");
+    expect(wIdle?.status).toBe("error");
+    expect(wIdle?.supersededBy).toBe("w_idle_race_fb");
+    expect(wIdle?.failure).toBe("initial provider error");
+    expect(afterIdleRace.reviewNudges).toBe(0);
+
+    // Scenario B: thread.deleted race during threads.stop cancels fallback spawn.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Delete race unit", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(3);
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_del_race", status: "error" }),
+      error: "failed right before delete",
+    });
+    await SETTLE_WAIT();
+    expect(spawned).toHaveLength(3);
+
+    const afterDelRace = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    expect(afterDelRace.delegations.find((d) => d.threadId === "w_del_race")).toBeUndefined();
+
+    // Scenario C: thread.archived race during threads.stop cancels fallback spawn.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Archive race unit", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned).toHaveLength(4);
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_arch_race", status: "error" }),
+      error: "failed right before archive",
+    });
+    await SETTLE_WAIT();
+    expect(spawned).toHaveLength(4);
+  });
+
+  it("preserves partial single-entry project fallback overrides across catalog load/refresh and merges against non-canonical base.fallbacks[0]", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG, {
+      worker: {
+        providerId: "claude-code",
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "codex", model: "gpt-5.4" },
+          { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+        ],
+      },
+      project_worker: {
+        proj_partial: {
+          fallback: { permissionMode: "full" },
+        },
+      },
+    });
+
+    const beforeRefresh = (await harness.behavior.callRpc("get_project_worker", {
+      projectId: "proj_partial",
+    })) as { own: Record<string, unknown>; effective: Record<string, unknown> };
+    expect(beforeRefresh.own.fallback).toEqual({ permissionMode: "full" });
+    expect(beforeRefresh.effective.fallback).toEqual({
+      providerId: "codex",
+      model: "gpt-5.4",
+      permissionMode: "full",
+    });
+
+    // Trigger a live catalog refresh via a catalog-miss validation call (which runs refreshWorkerCatalog -> applyLoadedCatalog).
+    await expect(
+      harness.behavior.callRpc("set_worker_execution", {
+        providerId: "codex",
+        model: "nonexistent-model-triggers-refresh",
+      }),
+    ).rejects.toThrow();
+
+    const afterRefresh = (await harness.behavior.callRpc("get_project_worker", {
+      projectId: "proj_partial",
+    })) as { own: Record<string, unknown>; effective: Record<string, unknown> };
+    expect(afterRefresh.own.fallback).toEqual({ permissionMode: "full" });
+    expect(afterRefresh.effective.fallback).toEqual({
+      providerId: "codex",
+      model: "gpt-5.4",
+      permissionMode: "full",
+    });
+  });
+
+  it("does not advance round-robin-fallbacks cursor or spawn next fallback when signal aborts while awaiting threads.stop", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "round-robin-fallbacks",
+    });
+    await enable(harness);
+
+    let seq = 0;
+    const ids = ["w_abort_1", "w_after_1", "w_after_2"];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: ids[seq++]!, parentThreadId: THREAD });
+    });
+    harness.inspection.sdk.stub("threads.wait", async ({ threadId }: { threadId: string }) => {
+      if (threadId === "w_abort_1" || threadId === "w_after_1") {
+        throw new Error("will not reach idle by waiting alone");
+      }
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "w_abort_1" || threadId === "w_after_1" ? "error" : "idle",
+      }),
+    );
+
+    // Pre-aborted signal must not spawn even the primary worker.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Already aborted before start" },
+        { threadId: THREAD, projectId: "proj_1", signal: preAborted.signal },
+      ),
+    ).rejects.toThrow(/Delegation aborted before spawning worker/);
+    expect(spawned).toHaveLength(0);
+
+    const controller = new AbortController();
+    harness.inspection.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => {
+      if (threadId === "w_abort_1") {
+        controller.abort();
+      }
+      return { stopped: true };
+    });
+
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Aborted between retries" },
+        { threadId: THREAD, projectId: "proj_1", signal: controller.signal },
+      ),
+    ).rejects.toThrow(/Delegation aborted.*w_abort_1 was not superseded/);
+
+    // Must NOT have spawned any fallback worker during the aborted call.
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.model).toBe("claude-opus-5-5");
+
+    // Next delegation must still start fallback rotation at index 0 (gpt-5.4),
+    // proving the aborted call did not advance the round-robin-fallbacks cursor.
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Normal retry after abort" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5", "gpt-5.4"]);
+  });
+
+  it("preserves Automatic fallback exhausted within MAX_STORED_TEXT on verbose >300-char failure and blocks late duplicate thread.failed from clobbering it", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+    });
+    await enable(harness);
+
+    let attempt = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      attempt += 1;
+      if (attempt === 1) {
+        return makeThreadResponse({ id: "w_verbose_1", parentThreadId: THREAD });
+      }
+      throw new Error("fallback codex unavailable");
+    });
+
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Verbose failure unit", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+
+    const verboseError = `PROVIDER_STACK_TRACE: ${"x".repeat(450)}`;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_verbose_1", status: "error" }),
+      error: verboseError,
+    });
+    await SETTLE_WAIT();
+
+    const state = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    const record = state.delegations.find((d) => d.threadId === "w_verbose_1");
+    expect(record?.status).toBe("error");
+    expect(record?.failure).toContain("Automatic fallback exhausted");
+    expect(record?.failure).toContain("PROVIDER_STACK_TRACE:");
+    expect((record?.failure ?? "").length).toBeLessThanOrEqual(300);
+
+    const savedExhaustionFailure = record?.failure;
+    // Late duplicate thread.failed must NOT clobber the exhaustion summary.
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_verbose_1", status: "error" }),
+      error: "late duplicate noise",
+    });
+    await SETTLE_WAIT();
+
+    const afterDuplicate = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    expect(afterDuplicate.delegations.find((d) => d.threadId === "w_verbose_1")?.failure).toBe(
+      savedExhaustionFailure,
+    );
+  });
+
+  it("does not advance round-robin-fallbacks cursor when shared deadline expires before fallback 1 starts", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "round-robin-fallbacks",
+    });
+    await enable(harness);
+
+    let fakeNow = 2_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      let seq = 0;
+      const ids = ["w_dl_1", "w_after_1", "w_after_2"];
+      harness.inspection.sdk.stub("threads.spawn", async (args) => {
+        spawned.push(args as unknown as Record<string, unknown>);
+        return makeThreadResponse({ id: ids[seq++]!, parentThreadId: THREAD });
+      });
+      harness.inspection.sdk.stub("threads.wait", async ({ threadId }: { threadId: string }) => {
+        if (threadId === "w_dl_1") {
+          // Primary burns the entire 10s shared deadline before failing.
+          fakeNow += 15_000;
+          throw new Error("will not reach idle");
+        }
+        if (threadId === "w_after_1") {
+          throw new Error("will not reach idle");
+        }
+        return makeThreadResponse({ id: threadId, status: "idle" });
+      });
+      harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+        makeThreadResponse({
+          id: threadId,
+          status: threadId === "w_dl_1" || threadId === "w_after_1" ? "error" : "idle",
+        }),
+      );
+
+      const timedOut = String(
+        await harness.behavior.callAgentTool(
+          DELEGATE_TOOL,
+          { task: "Deadline expires on primary", timeoutSeconds: 10 },
+          { threadId: THREAD, projectId: "proj_1" },
+        ),
+      );
+      expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5"]);
+      expect(timedOut).toContain("Shared timeout");
+      expect(timedOut).toContain("w_dl_1");
+
+      // Next delegation fails primary within deadline: fallback rotation must still start at index 0 (gpt-5.4).
+      spawned = [];
+      await harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Follow-up after deadline expiry", timeoutSeconds: 10 },
+        { threadId: THREAD, projectId: "proj_1" },
+      );
+      expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5", "gpt-5.4"]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("uses primary label and (retry) title when round-robin falls through onto the configured primary (sync and async)", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+      modelRotation: "round-robin",
+    });
+    await enable(harness);
+
+    // Call 1 (async): index 0 starts on primary (opus), finishes idle to advance cursor to index 1.
+    let seq = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: `w_rr_primary_${++seq}`, parentThreadId: THREAD });
+    });
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Advance cursor", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "w_rr_primary_1", status: "idle" }),
+      lastAssistantText: "ok",
+    });
+    await SETTLE_WAIT();
+
+    // Call 2 (async): index 1 starts on fallback (gpt-5.4); when it fails, async retry lands on primary (opus)
+    // and must use `(retry)` title rather than `(fallback)`.
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Async rotated primary", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    expect(spawned.map((s) => ({ model: s.model, title: s.title }))).toEqual([
+      { model: "gpt-5.4", title: "Async rotated primary" },
+    ]);
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "w_rr_primary_2", status: "error" }),
+      error: "codex down",
+    });
+    await SETTLE_WAIT();
+    expect(spawned.map((s) => ({ model: s.model, title: s.title }))).toEqual([
+      { model: "gpt-5.4", title: "Async rotated primary" },
+      { model: "claude-opus-5-5", title: "Async rotated primary (retry)" },
+    ]);
+  });
+
+  it("labels unavailable rotated primary as primary/preset rather than fallback on fall-through (sync and async)", async () => {
+    const primaryOfflineCatalog: ProviderCatalogFixture = {
+      providers: [
+        { id: "codex", available: true, capabilities: { permissionModes: ["full"] } },
+        { id: "claude-code", available: false },
+      ],
+      models: {
+        codex: [{ id: "gpt-5.4" }],
+        "claude-code": [{ id: "claude-opus-5-5" }],
+      },
+    };
+    const { harness } = await load(
+      {},
+      undefined,
+      primaryOfflineCatalog,
+      {
+        worker: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+          modelRotation: "round-robin",
+          presets: {
+            build: {
+              providerId: "claude-code",
+              model: "claude-opus-5-5",
+              fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+              modelRotation: "round-robin",
+            },
+          },
+        },
+      },
+    );
+    await enable(harness);
+
+    // Worker-level (no preset): call 1 starts on index 0 (offline primary -> falls back to gpt-5.4).
+    // Call 2 starts on index 1 (gpt-5.4) and fails -> retries onto configured primary (offline claude-code).
+    let seq = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: `w_unavail_${++seq}`, parentThreadId: THREAD });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+      makeThreadResponse({
+        id: threadId,
+        status: threadId === "w_unavail_1" ? "idle" : "error",
+      }),
+    );
+    harness.inspection.sdk.stub("threads.wait", async ({ threadId }: { threadId: string }) => {
+      if (threadId === "w_unavail_1") {
+        return makeThreadResponse({ id: threadId, status: "idle" });
+      }
+      throw new Error("will not reach idle");
+    });
+
+    // Call 1 (worker-level, sync): advances cursor from 0 -> 1.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Prime cursor worker" },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    // Call 2 (worker-level, sync): starts on gpt-5.4, fails, tries configured primary (claude-code unavailable).
+    await expect(
+      harness.behavior.callAgentTool(
+        DELEGATE_TOOL,
+        { task: "Sync rotated primary unavailable" },
+        { threadId: THREAD, projectId: "proj_1" },
+      ),
+    ).rejects.toThrow(
+      /Cannot retry on worker primary: provider "claude-code" is currently unavailable/,
+    );
+
+    // Preset-level (`build`, async): call 1 starts on index 0 (offline primary -> falls back to gpt-5.4).
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Prime cursor build", preset: "build", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    // Call 2 (preset `build`, async): starts on index 1 (gpt-5.4); when it fails, async retry onto primary
+    // must report `Cannot retry on preset "build"` rather than `preset "build" fallback`.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Async preset rotated primary unavailable", preset: "build", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_1" },
+    );
+    const asyncWorkerId = `w_unavail_${seq}`;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: asyncWorkerId, status: "error" }),
+      error: "codex crashed",
+    });
+    await SETTLE_WAIT();
+    const state = (await harness.behavior.callRpc("get_state", {
+      threadId: THREAD,
+    })) as OrchestratorStateDto;
+    const failedRecord = state.delegations.find((d) => d.threadId === asyncWorkerId);
+    expect(failedRecord?.failure).toContain(
+      'Cannot retry on preset "build": provider "claude-code" is currently unavailable',
+    );
+    expect(failedRecord?.failure).not.toContain('preset "build" fallback');
   });
 });

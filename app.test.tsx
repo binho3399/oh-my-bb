@@ -3,7 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { loadPluginApp, renderSlot, type RenderedSlot } from "@get-bb/plugin-sdk/testing/app";
-import type { EnforcementLevel, Violation, WorkerConfig } from "./shared";
+import {
+  canonicalFallbackFields,
+  executionFields,
+  isNonEmptyExecution,
+  normalizeFallbacks,
+  type EnforcementLevel,
+  type Violation,
+  type WorkerConfig,
+  type WorkerExecution,
+} from "./shared";
 
 const app = await loadPluginApp(() => import("./app"));
 const customization = app.composerCustomizations[0]!;
@@ -679,12 +688,30 @@ describe("the settings section", () => {
     const effectiveProjectWorker = (projectId: string): WorkerConfig => {
       const override = projectWorker[projectId];
       if (override === undefined) return worker;
-      const fallback = { ...worker.fallback, ...override.fallback };
+      const exec = { ...executionFields(worker), ...executionFields(override) };
+      const baseFallbacks = normalizeFallbacks(worker, false);
+      let effectiveFallbacks: WorkerExecution[];
+      if (override.fallbacks !== undefined) {
+        const overrideList = normalizeFallbacks(override, false);
+        effectiveFallbacks = overrideList.length > 0 ? overrideList : baseFallbacks;
+      } else if (isNonEmptyExecution(override.fallback)) {
+        const cleaned = executionFields(override.fallback);
+        if (cleaned.providerId !== undefined && cleaned.model !== undefined) {
+          effectiveFallbacks = [cleaned];
+        } else {
+          const merged = { ...executionFields(worker.fallback ?? {}), ...cleaned };
+          effectiveFallbacks = isNonEmptyExecution(merged) ? [merged] : [];
+        }
+      } else {
+        effectiveFallbacks = baseFallbacks;
+      }
+      const fallbackFields = canonicalFallbackFields(effectiveFallbacks);
+      const effectiveRotation = override.modelRotation ?? worker.modelRotation;
       const presets = { ...(worker.presets ?? {}), ...(override.presets ?? {}) };
       return {
-        ...worker,
-        ...override,
-        ...(Object.keys(fallback).length === 0 ? {} : { fallback }),
+        ...exec,
+        ...fallbackFields,
+        ...(effectiveRotation === undefined ? {} : { modelRotation: effectiveRotation }),
         ...(Object.keys(presets).length === 0 ? {} : { presets }),
       };
     };
@@ -2312,5 +2339,1134 @@ describe("the settings section", () => {
     expect(
       within(slot.container).queryByTestId("worker-preset-review-unavailable"),
     ).toBeNull();
+  });
+
+  it("supports adding, editing, reordering, removing, capping at 5, and dropping multi-fallback worker chains", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "primary-model",
+      modelRotation: "round-robin",
+      fallback: {
+        providerId: "command-code",
+        model: "fb-1",
+        reasoningLevel: "medium",
+        permissionMode: "accept-edits",
+      },
+      presets: {
+        build: { providerId: "command-code", model: "build-model" },
+      },
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    // Single fallback has no rank badge or reorder/remove buttons, and shows + Add fallback.
+    expect(query.queryByTestId("worker-fallback-0-rank")).toBeNull();
+    expect(query.queryByRole("button", { name: "Move fallback 1 up" })).toBeNull();
+    expect(query.getByTestId("worker-fallback-add")).toBeTruthy();
+
+    // Add 2nd fallback -> canonical { fallback: list[0], fallbacks: [fb1, fb2] }, preserving rotation & presets.
+    await click(query.getByTestId("worker-fallback-add"));
+    expect(lastWrite(rpc)).toEqual({
+      providerId: "command-code",
+      model: "primary-model",
+      modelRotation: "round-robin",
+      fallback: {
+        providerId: "command-code",
+        model: "fb-1",
+        reasoningLevel: "medium",
+        permissionMode: "accept-edits",
+      },
+      fallbacks: [
+        {
+          providerId: "command-code",
+          model: "fb-1",
+          reasoningLevel: "medium",
+          permissionMode: "accept-edits",
+        },
+        {
+          providerId: "command-code",
+          model: "model-a",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+        },
+      ],
+      presets: {
+        build: { providerId: "command-code", model: "build-model" },
+      },
+    });
+    expect(query.getByTestId("worker-fallback-0-rank").textContent).toBe("#1");
+    expect(query.getByTestId("worker-fallback-1-rank").textContent).toBe("#2");
+
+    // Edit 2nd fallback's model to distinguish entries before reordering.
+    const row1 = query.getByTestId("worker-fallback-row-1");
+    const row1Picker = within(row1).getByTestId("bb-provider-model-picker");
+    await act(async () => {
+      fireEvent.change(within(row1Picker).getByLabelText("Model"), { target: { value: "fb-2" } });
+    });
+    await click(within(row1Picker).getByRole("button", { name: "Apply execution selection" }));
+    expect(lastWrite(rpc)?.fallbacks?.map((entry) => entry.model)).toEqual(["fb-1", "fb-2"]);
+
+    // Add 3rd fallback and edit its model to fb-3.
+    await click(query.getByTestId("worker-fallback-add"));
+    const row2 = query.getByTestId("worker-fallback-row-2");
+    const row2Picker = within(row2).getByTestId("bb-provider-model-picker");
+    await act(async () => {
+      fireEvent.change(within(row2Picker).getByLabelText("Model"), { target: { value: "fb-3" } });
+    });
+    await click(within(row2Picker).getByRole("button", { name: "Apply execution selection" }));
+    expect(lastWrite(rpc)?.fallbacks?.map((entry) => entry.model)).toEqual([
+      "fb-1",
+      "fb-2",
+      "fb-3",
+    ]);
+
+    // Boundary disabled states: #1 up disabled, #3 down disabled.
+    expect((query.getByRole("button", { name: "Move fallback 1 up" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((query.getByRole("button", { name: "Move fallback 3 down" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Move #2 up -> [fb-2, fb-1, fb-3] and fallback mirrors fallbacks[0].
+    await click(query.getByRole("button", { name: "Move fallback 2 up" }));
+    expect(lastWrite(rpc)?.fallback?.model).toBe("fb-2");
+    expect(lastWrite(rpc)?.fallbacks?.map((entry) => entry.model)).toEqual([
+      "fb-2",
+      "fb-1",
+      "fb-3",
+    ]);
+
+    // Move #1 down -> [fb-1, fb-2, fb-3].
+    await click(query.getByRole("button", { name: "Move fallback 1 down" }));
+    expect(lastWrite(rpc)?.fallback?.model).toBe("fb-1");
+    expect(lastWrite(rpc)?.fallbacks?.map((entry) => entry.model)).toEqual([
+      "fb-1",
+      "fb-2",
+      "fb-3",
+    ]);
+
+    // Add 4th and 5th -> capped at MAX_FALLBACKS (5), add button replaced by max-reached label.
+    await click(query.getByTestId("worker-fallback-add"));
+    await click(query.getByTestId("worker-fallback-add"));
+    expect(lastWrite(rpc)?.fallbacks).toHaveLength(5);
+    expect(query.queryByTestId("worker-fallback-add")).toBeNull();
+    expect(query.getByTestId("worker-fallback-max-reached").textContent).toContain(
+      "Maximum 5 fallbacks reached",
+    );
+
+    // Remove down to 1 fallback -> canonical single-fallback shape without `fallbacks` key.
+    await click(query.getByRole("button", { name: "Remove fallback 5" }));
+    await click(query.getByRole("button", { name: "Remove fallback 4" }));
+    await click(query.getByRole("button", { name: "Remove fallback 3" }));
+    await click(query.getByRole("button", { name: "Remove fallback 2" }));
+    expect(lastWrite(rpc)?.fallback?.model).toBe("fb-1");
+    expect("fallbacks" in (lastWrite(rpc) ?? {})).toBe(false);
+    expect(query.queryByTestId("worker-fallback-0-rank")).toBeNull();
+
+    // Add 2nd again then press Report -> strips both fallback and fallbacks while keeping execution, rotation, and presets.
+    await click(query.getByTestId("worker-fallback-add"));
+    expect(lastWrite(rpc)?.fallbacks).toHaveLength(2);
+    await click(query.getByRole("button", { name: "Report" }));
+    expect(lastWrite(rpc)).toEqual({
+      providerId: "command-code",
+      model: "primary-model",
+      modelRotation: "round-robin",
+      presets: {
+        build: { providerId: "command-code", model: "build-model" },
+      },
+    });
+  });
+
+  it("changes worker modelRotation on global and project scope, preserving explicit sequential override and resetting to inherit", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "primary-model",
+      fallback: { providerId: "command-code", model: "fb-1" },
+      fallbacks: [
+        { providerId: "command-code", model: "fb-1" },
+        { providerId: "command-code", model: "fb-2" },
+      ],
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    // Global defaults to sequential.
+    const rotationSelect = query.getByTestId("worker-model-rotation") as HTMLSelectElement;
+    expect(rotationSelect.value).toBe("sequential");
+
+    // Switch Global to round-robin -> saves modelRotation while keeping execution and fallbacks.
+    await act(async () => {
+      fireEvent.change(rotationSelect, { target: { value: "round-robin" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)).toEqual({
+      providerId: "command-code",
+      model: "primary-model",
+      fallback: { providerId: "command-code", model: "fb-1" },
+      fallbacks: [
+        { providerId: "command-code", model: "fb-1" },
+        { providerId: "command-code", model: "fb-2" },
+      ],
+      modelRotation: "round-robin",
+    });
+
+    // Switch Global to round-robin-fallbacks and back to round-robin.
+    await act(async () => {
+      fireEvent.change(rotationSelect, { target: { value: "round-robin-fallbacks" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.modelRotation).toBe("round-robin-fallbacks");
+
+    await act(async () => {
+      fireEvent.change(rotationSelect, { target: { value: "round-robin" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.modelRotation).toBe("round-robin");
+
+    // Switch to project scope -> inherits Global round-robin.
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    const projectRotation = query.getByTestId("worker-model-rotation") as HTMLSelectElement;
+    expect(projectRotation.value).toBe("");
+    expect(projectRotation.options[0]?.textContent).toBe("Inherit (Round-robin all)");
+    expect(query.getByTestId("worker-model-rotation-inherited").textContent).toBe(
+      "Inherited from Global",
+    );
+
+    // Override project rotation explicitly back to "sequential" -> must be persisted, not dropped.
+    await act(async () => {
+      fireEvent.change(projectRotation, { target: { value: "sequential" } });
+    });
+    await flush();
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: { modelRotation: "sequential" },
+    });
+    expect(projectRotation.value).toBe("sequential");
+    expect(query.queryByTestId("worker-model-rotation-inherited")).toBeNull();
+
+    // Editing worker execution in project scope preserves explicit modelRotation: "sequential".
+    await click(query.getByRole("button", { name: "Custom" }));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toMatchObject({
+      projectId: "proj_alpha",
+      config: {
+        providerId: "command-code",
+        model: "model-a",
+        modelRotation: "sequential",
+      },
+    });
+
+    // Clearing project execution keeps modelRotation: "sequential".
+    await click(query.getByRole("button", { name: "Inherit" }));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: { modelRotation: "sequential" },
+    });
+
+    // Resetting project rotation back to Inherit ("") clears the override to null and restores inherited label.
+    await act(async () => {
+      fireEvent.change(projectRotation, { target: { value: "" } });
+    });
+    await flush();
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: null,
+    });
+    expect(projectRotation.value).toBe("");
+    expect(projectRotation.options[0]?.textContent).toBe("Inherit (Round-robin all)");
+    expect(query.getByTestId("worker-model-rotation-inherited")).toBeTruthy();
+  });
+
+  it("supports multi-fallback chains and modelRotation on presets, preserving fields across edits and capping at 5", async () => {
+    const multiModelSdk = makeSettingsSdk(
+      "accept-edits",
+      [
+        {
+          id: "command-code",
+          name: "Command Code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          name: "Pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      {
+        "command-code": [
+          { id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" },
+          { id: "model-b", name: "Model B", isDefault: false, defaultReasoningEffort: "low" },
+        ],
+        pi: [
+          { id: "pi-1", name: "Pi 1", isDefault: true, defaultReasoningEffort: "medium" },
+          { id: "pi-2", name: "Pi 2", isDefault: false, defaultReasoningEffort: "low" },
+        ],
+      },
+    );
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "top-model",
+      fallback: { providerId: "pi", model: "pi-1" },
+      fallbacks: [
+        { providerId: "pi", model: "pi-1" },
+        { providerId: "command-code", model: "model-b" },
+      ],
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "build-primary",
+          reasoningLevel: "high",
+          permissionMode: "full",
+        },
+        research: {
+          modelRotation: "round-robin",
+        },
+      },
+    });
+    const slot = mountSettings(rpc, multiModelSdk);
+    await flush();
+    const query = within(slot.container);
+
+    // Rotation-only preset shows accurate hint.
+    const researchSection = query.getByTestId("worker-preset-research");
+    expect(researchSection.textContent).toContain(
+      "Runs on the worker execution; only its rotation is set.",
+    );
+    expect(
+      (query.getByTestId("worker-preset-research-rotation") as HTMLSelectElement).value,
+    ).toBe("round-robin");
+
+    // Inherited multi-fallback summary on build preset lists the ordered chain.
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-inherited").textContent,
+    ).toBe("Uses worker fallbacks (pi / pi-1 → command-code / model-b)");
+
+    // Set preset rotation on build first.
+    const buildRotation = query.getByTestId("worker-preset-build-rotation") as HTMLSelectElement;
+    expect(buildRotation.value).toBe("");
+    expect(buildRotation.options[0]?.textContent).toBe("Inherit (Sequential)");
+    await act(async () => {
+      fireEvent.change(buildRotation, { target: { value: "round-robin-fallbacks" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-primary",
+      reasoningLevel: "high",
+      permissionMode: "full",
+      modelRotation: "round-robin-fallbacks",
+    });
+
+    // Set 1st fallback on build -> preserves execution & modelRotation, strips reasoningLevel/serviceTier.
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Set fallback for build" }));
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-primary",
+      reasoningLevel: "high",
+      permissionMode: "full",
+      modelRotation: "round-robin-fallbacks",
+      fallback: {
+        providerId: "command-code",
+        model: "model-a",
+        permissionMode: "accept-edits",
+      },
+    });
+    expect("fallbacks" in (lastWrite(rpc)?.presets?.build ?? {})).toBe(false);
+
+    // Add 2nd fallback -> canonical { fallback: list[0], fallbacks: [fb1, fb2] }, preserving modelRotation.
+    await click(within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-add"));
+    expect(lastWrite(rpc)?.presets?.build?.fallbacks).toHaveLength(2);
+    expect(lastWrite(rpc)?.presets?.build?.modelRotation).toBe("round-robin-fallbacks");
+
+    // Change 2nd fallback provider to pi (clamps permissionMode to full) and verify 1st is untouched.
+    const fb2Provider = within(buildFallbackGroup).getByLabelText(
+      "Fallback 2 provider for build",
+    ) as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(fb2Provider, { target: { value: "pi" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.build?.fallbacks).toEqual([
+      { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+      { providerId: "pi", model: "pi-1", permissionMode: "full" },
+    ]);
+
+    // Move #2 up -> [pi/pi-1, command-code/model-a] and fallback mirrors fallbacks[0].
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Move fallback 2 up for build" }));
+    expect(lastWrite(rpc)?.presets?.build?.fallback).toEqual({
+      providerId: "pi",
+      model: "pi-1",
+      permissionMode: "full",
+    });
+    expect(lastWrite(rpc)?.presets?.build?.fallbacks).toEqual([
+      { providerId: "pi", model: "pi-1", permissionMode: "full" },
+      { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+    ]);
+
+    // Editing preset execution permission preserves multi-fallback chain & modelRotation.
+    const buildRow = query.getByText("Build").closest("div")!;
+    const buildPerm = within(buildRow).getByLabelText("Permission mode") as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(buildPerm, { target: { value: "auto" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-primary",
+      reasoningLevel: "high",
+      permissionMode: "auto",
+      modelRotation: "round-robin-fallbacks",
+      fallback: { providerId: "pi", model: "pi-1", permissionMode: "full" },
+      fallbacks: [
+        { providerId: "pi", model: "pi-1", permissionMode: "full" },
+        { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+      ],
+    });
+
+    // Add up to 5 fallbacks -> max-reached indicator replaces + Add fallback.
+    await click(within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-add"));
+    await click(within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-add"));
+    await click(within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-add"));
+    expect(lastWrite(rpc)?.presets?.build?.fallbacks).toHaveLength(5);
+    expect(within(buildFallbackGroup).queryByTestId("worker-preset-build-fallback-add")).toBeNull();
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-max-reached").textContent,
+    ).toContain("Maximum 5 fallbacks reached");
+
+    // Remove entries down to 1 -> canonical single-fallback shape without `fallbacks`.
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Remove fallback 5 for build" }));
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Remove fallback 4 for build" }));
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Remove fallback 3 for build" }));
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Remove fallback 2 for build" }));
+    expect(lastWrite(rpc)?.presets?.build?.fallback).toEqual({
+      providerId: "pi",
+      model: "pi-1",
+      permissionMode: "full",
+    });
+    expect("fallbacks" in (lastWrite(rpc)?.presets?.build ?? {})).toBe(false);
+
+    // Clear removes all fallbacks while keeping execution and modelRotation.
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Clear fallback for build" }));
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-primary",
+      reasoningLevel: "high",
+      permissionMode: "auto",
+      modelRotation: "round-robin-fallbacks",
+    });
+
+    // Resetting build rotation back to Inherit keeps execution intact.
+    await act(async () => {
+      fireEvent.change(buildRotation, { target: { value: "" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-primary",
+      reasoningLevel: "high",
+      permissionMode: "auto",
+    });
+    expect("modelRotation" in (lastWrite(rpc)?.presets?.build ?? {})).toBe(false);
+  });
+
+  it("displays inherited multi-fallback chains and preset rotation as disabled in project scope", async () => {
+    const sdk = makeSettingsSdk("accept-edits", [
+      {
+        id: "command-code",
+        name: "Command Code",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+      },
+      {
+        id: "acp-antigravity",
+        name: "Antigravity",
+        available: false,
+      },
+    ]);
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+      modelRotation: "round-robin",
+      fallback: { providerId: "command-code", model: "global-fb-1" },
+      fallbacks: [
+        { providerId: "command-code", model: "global-fb-1" },
+        { providerId: "acp-antigravity", model: "global-fb-2" },
+      ],
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "global-build",
+          modelRotation: "round-robin-fallbacks",
+          fallback: { providerId: "command-code", model: "build-fb-1" },
+          fallbacks: [
+            { providerId: "command-code", model: "build-fb-1" },
+            { providerId: "acp-antigravity", model: "build-fb-2" },
+          ],
+        },
+      },
+    });
+    const slot = mountSettings(rpc, sdk);
+    await flush();
+    const query = within(slot.container);
+
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    // Inherited multi-fallback worker chain renders both rows disabled with rank badges, inherited badge, and no mutation controls.
+    expect(query.getByTestId("worker-fallback-0-rank").textContent).toBe("#1");
+    expect(query.getByTestId("worker-fallback-1-rank").textContent).toBe("#2");
+    expect(query.getByTestId("worker-fallback-inherited").textContent).toBe(
+      "Inherited from Global",
+    );
+    expect(query.getByTestId("worker-fallback-1-unavailable").textContent).toBe(
+      "(provider unavailable)",
+    );
+    expect(query.queryByTestId("worker-fallback-add")).toBeNull();
+    expect(query.queryByRole("button", { name: "Move fallback 1 down" })).toBeNull();
+    expect(query.queryByRole("button", { name: "Remove fallback 1" })).toBeNull();
+
+    const row0Perm = within(query.getByTestId("worker-fallback-row-0")).getByLabelText(
+      "Permission mode",
+    ) as HTMLSelectElement;
+    const row1Perm = within(query.getByTestId("worker-fallback-row-1")).getByLabelText(
+      "Fallback 2 permission mode",
+    ) as HTMLSelectElement;
+    expect(row0Perm.disabled).toBe(true);
+    expect(row1Perm.disabled).toBe(true);
+
+    // Inherited preset multi-fallback chain & rotation render disabled with inherited badges and no mutation controls.
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-0-rank").textContent,
+    ).toBe("#1");
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-1-rank").textContent,
+    ).toBe("#2");
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-inherited").textContent,
+    ).toBe("Inherited from Global");
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-1-unavailable")
+        .textContent,
+    ).toBe("(provider unavailable)");
+    expect(
+      (
+        within(buildFallbackGroup).getByLabelText(
+          "Fallback provider for build",
+        ) as HTMLSelectElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (
+        within(buildFallbackGroup).getByLabelText(
+          "Fallback 2 provider for build",
+        ) as HTMLSelectElement
+      ).disabled,
+    ).toBe(true);
+    expect(within(buildFallbackGroup).queryByTestId("worker-preset-build-fallback-add")).toBeNull();
+    expect(
+      within(buildFallbackGroup).queryByRole("button", { name: "Clear fallback for build" }),
+    ).toBeNull();
+
+    const buildRotation = query.getByTestId("worker-preset-build-rotation") as HTMLSelectElement;
+    expect(buildRotation.value).toBe("round-robin-fallbacks");
+    expect(buildRotation.disabled).toBe(true);
+    expect(query.getByTestId("worker-preset-build-rotation-inherited").textContent).toBe(
+      "Inherited from Global",
+    );
+  });
+
+  it("saves project-scope preset multi-fallback chains and explicit sequential rotation via set_project_worker without copying global state", async () => {
+    const multiModelSdk = makeSettingsSdk(
+      "accept-edits",
+      [
+        {
+          id: "command-code",
+          name: "Command Code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "pi",
+          name: "Pi",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      {
+        "command-code": [
+          { id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" },
+        ],
+        pi: [{ id: "pi-1", name: "Pi 1", isDefault: true, defaultReasoningEffort: "medium" }],
+      },
+    );
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+      modelRotation: "round-robin",
+      fallback: { providerId: "pi", model: "pi-1" },
+    });
+    rpc.projectWorker.proj_alpha = {
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "proj-build",
+          permissionMode: "full",
+          fallback: { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+        },
+      },
+    };
+    const slot = mountSettings(rpc, multiModelSdk);
+    await flush();
+    const query = within(slot.container);
+
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    // Project build preset inherits global round-robin until overridden to sequential.
+    const buildRotation = query.getByTestId("worker-preset-build-rotation") as HTMLSelectElement;
+    expect(buildRotation.value).toBe("");
+    expect(buildRotation.options[0]?.textContent).toBe("Inherit (Round-robin all)");
+
+    await act(async () => {
+      fireEvent.change(buildRotation, { target: { value: "sequential" } });
+    });
+    await flush();
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: {
+        presets: {
+          build: {
+            providerId: "command-code",
+            model: "proj-build",
+            permissionMode: "full",
+            modelRotation: "sequential",
+            fallback: {
+              providerId: "command-code",
+              model: "model-a",
+              permissionMode: "accept-edits",
+            },
+          },
+        },
+      },
+    });
+
+    // Adding a 2nd preset fallback in project scope writes canonical { fallback, fallbacks } and preserves modelRotation: "sequential".
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    await click(within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-add"));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: {
+        presets: {
+          build: {
+            providerId: "command-code",
+            model: "proj-build",
+            permissionMode: "full",
+            modelRotation: "sequential",
+            fallback: {
+              providerId: "command-code",
+              model: "model-a",
+              permissionMode: "accept-edits",
+            },
+            fallbacks: [
+              {
+                providerId: "command-code",
+                model: "model-a",
+                permissionMode: "accept-edits",
+              },
+              {
+                providerId: "command-code",
+                model: "model-a",
+                permissionMode: "accept-edits",
+              },
+            ],
+          },
+        },
+      },
+    });
+  });
+
+  it("handles legacy partial project fallback patches and incomplete worker/preset fallbacks without mislabeling as inherited", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+      fallback: {
+        providerId: "command-code",
+        model: "global-fb",
+        permissionMode: "accept-edits",
+      },
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "build-primary",
+          fallbacks: [
+            { permissionMode: "full" },
+            { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+          ],
+        },
+      },
+    });
+    rpc.projectWorker.proj_alpha = {
+      fallback: { permissionMode: "full" },
+    };
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    // Mixed [partial, complete] preset fallback chain in Global surfaces the partial notice and lets Clear remove it.
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-partial").textContent,
+    ).toContain("incomplete");
+    await click(within(buildFallbackGroup).getByRole("button", { name: "Clear fallback for build" }));
+    expect(lastWrite(rpc)?.presets?.build).toEqual({
+      providerId: "command-code",
+      model: "build-primary",
+    });
+
+    // Switch to proj_alpha, which has a legacy partial single-entry fallback patch over Global's complete fallback.
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    // Must NOT mislabel as Inherited from Global; must show partial notice and disabled merged row.
+    expect(query.queryByTestId("worker-fallback-inherited")).toBeNull();
+    expect(query.getByTestId("worker-fallback-partial").textContent).toContain("incomplete");
+    const row0 = query.getByTestId("worker-fallback-row-0");
+    const row0Perm = within(row0).getByLabelText("Permission mode") as HTMLSelectElement;
+    expect(row0Perm.value).toBe("full");
+    expect(row0Perm.disabled).toBe(true);
+    expect(row0.textContent).toContain("overrides Global");
+
+    const fallbackButtons = query.getByRole("group", { name: "Worker fallback" });
+    const inheritGlobalBtn = within(fallbackButtons).getByRole("button", { name: "Inherit global" });
+    const retryBtn = within(fallbackButtons).getByRole("button", { name: "Retry" });
+    expect(inheritGlobalBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(retryBtn.getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking "Inherit global" must clear the partial project override instead of being a no-op.
+    await click(inheritGlobalBtn);
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: null,
+    });
+    expect(query.queryByTestId("worker-fallback-partial")).toBeNull();
+    expect(query.getByTestId("worker-fallback-inherited").textContent).toBe(
+      "Inherited from Global",
+    );
+    expect(
+      (within(query.getByTestId("worker-fallback-row-0")).getByLabelText("Permission mode") as HTMLSelectElement)
+        .value,
+    ).toBe("accept-edits");
+
+    // Global-scope incomplete fallback only: shows notice and Report clears it (not a no-op).
+    const globalPartialRpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+      fallback: { permissionMode: "full" },
+    });
+    const slot2 = mountSettings(globalPartialRpc);
+    await flush();
+    const query2 = within(slot2.container);
+    expect(query2.getByTestId("worker-fallback-partial").textContent).toContain("incomplete");
+    await click(query2.getByRole("button", { name: "Report" }));
+    expect(lastWrite(globalPartialRpc)).toEqual({
+      providerId: "command-code",
+      model: "global-primary",
+    });
+    expect(query2.queryByTestId("worker-fallback-partial")).toBeNull();
+  });
+
+  it("clears unbacked provider state on preset fallback reorder and remove when sibling rows share the same provider and model", async () => {
+    const sdk = makeSettingsSdk(
+      "accept-edits",
+      [
+        {
+          id: "command-code",
+          name: "Command Code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        },
+        {
+          id: "empty-provider",
+          name: "Empty Provider",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+      {
+        "command-code": [
+          { id: "model-a", name: "Model A", isDefault: true, defaultReasoningEffort: "high" },
+        ],
+        "empty-provider": [],
+      },
+    );
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "primary-model",
+      presets: {
+        review: {
+          providerId: "command-code",
+          model: "review-a",
+          fallbacks: [
+            { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+            { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+          ],
+        },
+      },
+    });
+    const slot = mountSettings(rpc, sdk);
+    await flush();
+    const query = within(slot.container);
+
+    const reviewFallbackGroup = query.getByRole("group", { name: "Fallback for review" });
+    const row0Provider = () =>
+      within(reviewFallbackGroup).getByLabelText("Fallback provider for review") as HTMLSelectElement;
+    const row0Model = () =>
+      within(reviewFallbackGroup).getByLabelText("Fallback model for review") as HTMLSelectElement;
+    const row1Model = () =>
+      within(reviewFallbackGroup).getByLabelText("Fallback 2 model for review") as HTMLSelectElement;
+
+    // Select an unbacked provider in row #1 while row #2 has the same saved (providerId, model).
+    await act(async () => {
+      fireEvent.change(row0Provider(), { target: { value: "empty-provider" } });
+    });
+    await flush();
+    expect(row0Model().value).toBe("");
+    expect(row0Model().disabled).toBe(true);
+
+    // Move row #1 down (swap #1 and #2): neither row should be stuck showing "No models available".
+    await click(
+      within(reviewFallbackGroup).getByRole("button", { name: "Move fallback 1 down for review" }),
+    );
+    expect(row0Model().value).toBe("model-a");
+    expect(row0Model().disabled).toBe(false);
+    expect(row1Model().value).toBe("model-a");
+    expect(row1Model().disabled).toBe(false);
+
+    // Select unbacked provider in row #1 again, then remove row #1: surviving row must NOT be stuck.
+    await act(async () => {
+      fireEvent.change(row0Provider(), { target: { value: "empty-provider" } });
+    });
+    await flush();
+    expect(row0Model().value).toBe("");
+    expect(row0Model().disabled).toBe(true);
+
+    await click(
+      within(reviewFallbackGroup).getByRole("button", { name: "Remove fallback 1 for review" }),
+    );
+    expect(row0Model().value).toBe("model-a");
+    expect(row0Model().disabled).toBe(false);
+  });
+
+  it("disables execution and fallback row controls while a scope switch load is in flight", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+      permissionMode: "full",
+      fallbacks: [
+        { providerId: "command-code", model: "fb-1", permissionMode: "accept-edits" },
+        { providerId: "command-code", model: "fb-2", permissionMode: "full" },
+      ],
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "build-primary",
+          permissionMode: "full",
+          fallbacks: [
+            { providerId: "command-code", model: "model-a", permissionMode: "accept-edits" },
+            { providerId: "command-code", model: "model-a", permissionMode: "full" },
+          ],
+        },
+      },
+    });
+    let resolveProjectLoad!: () => void;
+    const origGetProjectWorker = rpc.handlers.get_project_worker;
+    rpc.handlers.get_project_worker = async (input) => {
+      if (input.projectId === "proj_alpha") {
+        await new Promise<void>((resolve) => {
+          resolveProjectLoad = resolve;
+        });
+      }
+      return origGetProjectWorker(input);
+    };
+
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    // Start switching to proj_alpha while get_project_worker stays pending (loading === true).
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+
+    // Worker execution, worker fallback, and preset execution pickers and permission controls must be disabled during loading.
+    const allPickers = query.getAllByTestId("bb-provider-model-picker");
+    expect(allPickers).toHaveLength(4);
+    for (const picker of allPickers) {
+      expect(picker.getAttribute("data-disabled")).toBe("true");
+      expect((picker.querySelector("fieldset") as HTMLFieldSetElement).disabled).toBe(true);
+    }
+    for (const permSelect of query.getAllByLabelText("Permission mode") as HTMLSelectElement[]) {
+      expect(permSelect.disabled).toBe(true);
+    }
+    expect(
+      (query.getByLabelText("Fallback 2 permission mode") as HTMLSelectElement).disabled,
+    ).toBe(true);
+
+    // Worker fallback move/remove/add buttons must be disabled during loading.
+    expect((query.getByRole("button", { name: "Move fallback 1 down" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((query.getByRole("button", { name: "Remove fallback 1" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((query.getByTestId("worker-fallback-add") as HTMLButtonElement).disabled).toBe(true);
+
+    // Preset fallback selects, permission control, and move/remove/add/clear buttons must be disabled during loading.
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    expect(
+      (within(buildFallbackGroup).getByLabelText("Fallback provider for build") as HTMLSelectElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (within(buildFallbackGroup).getByLabelText("Fallback model for build") as HTMLSelectElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        within(buildFallbackGroup).getByLabelText(
+          "Fallback permission mode for build",
+        ) as HTMLSelectElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (
+        within(buildFallbackGroup).getByRole("button", {
+          name: "Move fallback 1 down for build",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (
+        within(buildFallbackGroup).getByRole("button", {
+          name: "Remove fallback 1 for build",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(
+      (within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-add") as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        within(buildFallbackGroup).getByRole("button", {
+          name: "Clear fallback for build",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    // Finish loading so cleanup leaves no dangling promise.
+    await act(async () => {
+      resolveProjectLoad();
+    });
+    await flush();
+  });
+
+  it("sends explicit presets: {} in Global and cleans Project cleanly when clearing a rotation-only or fallback-only preset", async () => {
+    // 1. Global rotation-only preset -> clearing sends { presets: {} }.
+    const rpcRotGlobal = makeSettingsRpc({
+      providerId: "command-code",
+      model: "model-a",
+      presets: {
+        review: { modelRotation: "round-robin" },
+      },
+    });
+    const slotRotGlobal = mountSettings(rpcRotGlobal);
+    await flush();
+    await act(async () => {
+      fireEvent.change(within(slotRotGlobal.container).getByTestId("worker-preset-review-rotation"), {
+        target: { value: "" },
+      });
+    });
+    await flush();
+    expect(lastWrite(rpcRotGlobal)).toEqual({
+      providerId: "command-code",
+      model: "model-a",
+      presets: {},
+    });
+
+    // 2. Global fallback-only preset -> clearing sends { presets: {} }.
+    const rpcFbGlobal = makeSettingsRpc({
+      providerId: "command-code",
+      model: "model-a",
+      presets: {
+        research: { fallback: { providerId: "command-code", model: "model-a" } },
+      },
+    });
+    const slotFbGlobal = mountSettings(rpcFbGlobal);
+    await flush();
+    await click(
+      within(slotFbGlobal.container).getByRole("button", { name: "Clear fallback for research" }),
+    );
+    expect(lastWrite(rpcFbGlobal)).toEqual({
+      providerId: "command-code",
+      model: "model-a",
+      presets: {},
+    });
+
+    // 3. Project rotation-only and fallback-only presets -> clearing removes project override cleanly (config: null).
+    const rpcProj = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+    });
+    rpcProj.projectWorker.proj_alpha = {
+      presets: {
+        review: { modelRotation: "round-robin" },
+      },
+    };
+    rpcProj.projectWorker.proj_beta = {
+      presets: {
+        research: { fallback: { providerId: "command-code", model: "model-a" } },
+      },
+    };
+    const slotProj = mountSettings(rpcProj);
+    await flush();
+    const queryProj = within(slotProj.container);
+
+    await act(async () => {
+      fireEvent.change(queryProj.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+    await act(async () => {
+      fireEvent.change(queryProj.getByTestId("worker-preset-review-rotation"), {
+        target: { value: "" },
+      });
+    });
+    await flush();
+    expect(rpcProj.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: null,
+    });
+
+    await act(async () => {
+      fireEvent.change(queryProj.getByLabelText("Scope"), { target: { value: "proj_beta" } });
+    });
+    await flush();
+    await click(queryProj.getByRole("button", { name: "Clear fallback for research" }));
+    expect(rpcProj.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_beta",
+      config: null,
+    });
+  });
+
+  it("supports project worker multi-fallback override + Inherit global, and whole-preset replacement when clicking Set on an inherited Global preset", async () => {
+    const rpc = makeSettingsRpc({
+      providerId: "command-code",
+      model: "global-primary",
+      fallbacks: [
+        { providerId: "command-code", model: "global-fb-1", permissionMode: "accept-edits" },
+        { providerId: "command-code", model: "global-fb-2", permissionMode: "full" },
+      ],
+      presets: {
+        build: {
+          providerId: "command-code",
+          model: "global-build",
+          permissionMode: "full",
+          modelRotation: "round-robin",
+          fallback: { providerId: "command-code", model: "global-build-fb", permissionMode: "full" },
+        },
+      },
+    });
+    const slot = mountSettings(rpc);
+    await flush();
+    const query = within(slot.container);
+
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+
+    // Initially inherits Global's 2-entry worker fallback chain.
+    expect(query.getByTestId("worker-fallback-inherited").textContent).toBe(
+      "Inherited from Global",
+    );
+    expect(query.getByTestId("worker-fallback-0-rank").textContent).toBe("#1");
+    expect(query.getByTestId("worker-fallback-1-rank").textContent).toBe("#2");
+
+    // Override worker fallbacks in project scope with Retry + Add fallback.
+    await click(query.getByRole("button", { name: "Retry" }));
+    await click(query.getByTestId("worker-fallback-add"));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: {
+        fallback: {
+          providerId: "command-code",
+          model: "model-a",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+        },
+        fallbacks: [
+          {
+            providerId: "command-code",
+            model: "model-a",
+            reasoningLevel: "high",
+            permissionMode: "accept-edits",
+          },
+          {
+            providerId: "command-code",
+            model: "model-a",
+            reasoningLevel: "high",
+            permissionMode: "accept-edits",
+          },
+        ],
+      },
+    });
+    expect(query.queryByTestId("worker-fallback-inherited")).toBeNull();
+
+    // Click "Inherit global" -> clears project fallbacks and restores Global's 2-entry chain.
+    await click(query.getByRole("button", { name: "Inherit global" }));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: null,
+    });
+    expect(query.getByTestId("worker-fallback-inherited").textContent).toBe(
+      "Inherited from Global",
+    );
+    expect(query.getByTestId("worker-fallback-1-rank").textContent).toBe("#2");
+
+    // Click Set on inherited Global build preset -> whole-preset replacement without copying Global's preset fallback or rotation.
+    const buildRow = query.getByTestId("worker-preset-build");
+    await click(within(buildRow).getByRole("button", { name: "Set" }));
+    expect(rpc.inputsOf("set_project_worker").at(-1)).toEqual({
+      projectId: "proj_alpha",
+      config: {
+        presets: {
+          build: {
+            providerId: "command-code",
+            model: "model-a",
+            reasoningLevel: "high",
+            permissionMode: "accept-edits",
+          },
+        },
+      },
+    });
+    const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });
+    expect(
+      within(buildFallbackGroup).getByTestId("worker-preset-build-fallback-inherited").textContent,
+    ).toBe("Uses worker fallbacks (command-code / global-fb-1 → command-code / global-fb-2)");
+    expect(
+      (query.getByTestId("worker-preset-build-rotation") as HTMLSelectElement).value,
+    ).toBe("");
   });
 });

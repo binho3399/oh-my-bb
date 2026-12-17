@@ -277,10 +277,23 @@ pair rather than a switch:
   `Custom` (the provider, model, reasoning level and service tier you pick with
   BB's own picker).
 - **Retry a failed worker** `Report` (hand the failure back to the orchestrator)
-  or `Retry` (re-delegate the same brief on a second provider, model and access
-  you pick, each with its own picker). Each saved preset under **Presets**
-  (`Build`, `Review`, `Research`) can also configure its own fallback,
-  overriding the worker-level retry target for delegations that name that kind.
+  or `Retry` (re-delegate the same brief along an ordered fallback chain of up
+  to 5 provider/model/access entries you pick). Each saved preset under
+  **Presets** (`Build`, `Review`, `Research`) can also configure its own
+  ordered fallback chain (up to 5 entries), overriding the worker-level chain
+  for delegations that name that kind.
+- **Model rotation** `Sequential` (default), `Round-robin all` (`round-robin`),
+  or `Round-robin fallbacks` (`round-robin-fallbacks`), configurable at both
+  worker level and per preset. `Sequential` always starts on the primary model
+  and walks fallbacks in order on failure; `Round-robin all` rotates consecutive
+  delegations across the deduplicated `[primary, ...fallbacks]` ring and falls
+  back along the rest of the ring on failure; `Round-robin fallbacks` always
+  starts on the primary model and lazily rotates which fallback runs first only
+  when the primary fails (with 2+ fallbacks configured). Under a `Flexible`
+  scope, a call-level `provider`/`providerId` or `model` override disables
+  primary rotation for that delegation. Rotation cursors live in memory per
+  scope (`global` or project, per preset) and increment synchronously so
+  parallel fan-outs receive consecutive indices.
 - **Per-unit model overrides** `Pinned` (default) or `Flexible`. Pinned runs
   every worker on the execution above, or on a stored kind it names as a preset:
   a delegation that passes `model`, `provider`, `reasoning` or `permissionMode`
@@ -337,28 +350,55 @@ the merge runs in your checkout and its conflicts land in the report.
 environment directly. Deleting a worktree is core's `bb environment delete <id>`,
 refused while its worker thread is live.
 
-The retry runs once, and it covers both ways a worker fails: a spawn the
-provider refuses outright, and a worker thread that lands in `error`. When a
-delegation names a `preset` that has its own fallback, it retries on that
-preset's fallback; otherwise it falls back to the worker-level fallback when
-one is configured. A project-scope preset replaces the Global preset of the
-same kind as a whole, including its fallback (there is no field-wise
-inheritance between project and Global presets): a project `build` preset
-without its own fallback therefore retries on the effective worker-level
-fallback, not on the Global `build` preset's fallback. The fallback inherits
-every field it does not name from the execution the first attempt used, so a
-preset retry keeps the lane's reasoning level and permission mode unless the
-fallback sets them. A failed primary worker that is retried on the fallback is
-marked superseded and owes no verdict — only the retry owes one — and if
-`verify: true` was requested, the check unit runs on the retry's execution and
-worktree. The orchestrator is told which model the retry used, and the contract
-tells it not to redo the work itself (adding one sentence when any stored kind
-defines its own fallback: *"Saved kinds with their own fallback retry on it
-instead."* when a worker-level fallback is also set, or *"Saved kinds with
-their own fallback retry once on it."* otherwise). A delegation made with
-`waitForResult: false` is returned to you before it can fail, so the retry
-happens for a spawn failure but not for a turn failure; the tool says so when a
-fallback is configured.
+Fallback retries walk the ordered fallback chain (up to 5 entries) and cover
+both ways a worker fails: a spawn the provider refuses outright, and a worker
+thread that lands in `error`. When a delegation names a `preset` with its own
+fallback chain, it uses that preset's chain; otherwise it uses the worker-level
+fallback chain when configured. Model rotation resolves the same way
+(`preset.modelRotation`, else worker `modelRotation`, defaulting to
+`sequential`). In project scope:
+- a non-empty project `fallbacks` chain or a complete project `fallback`
+  `(providerId, model)` pair replaces the Global worker fallback chain (while a
+  legacy partial single-entry project `fallback` patch merges over Global
+  `fallback`);
+- a project `modelRotation` overrides Global `modelRotation` when set and
+  inherits it when unset;
+- a project-scope preset replaces the Global preset of the same kind as a
+  whole, including its fallback chain and `modelRotation` (no field-wise
+  inheritance), so a project `build` preset without its own fallback chain
+  retries on the effective worker-level fallback chain and without its own
+  rotation inherits the effective worker-level rotation mode.
+
+Each fallback inherits every field it does not name from the primary execution,
+so a preset retry keeps the lane's reasoning level and permission mode unless
+the fallback sets them. Before spawning the next fallback after an `error`
+settlement, the server issues a best-effort stop on the failed worker so
+`provider-retry` cannot revive or double-run it on the same checkout or
+worktree. Retries reuse the same `workerEnvironmentId` (checkout or worktree)
+and chain `supersededBy` across attempts: every superseded failed worker owes
+no verdict — only the final attempt (or the last un-superseded failed worker if
+every fallback fails) owes one — and if `verify: true` was requested, the check
+unit runs on the retry's execution and worktree.
+
+- **Synchronous delegations** (`waitForResult` omitted or `true`) walk all
+  candidates under one shared total timeout deadline (`timeoutSeconds`, 10–3,600
+  seconds, default 900). If the deadline expires before remaining fallbacks can
+  start, retrying stops and the shared timeout is reported.
+- **Asynchronous delegations** (`waitForResult: false`) retry spawn failures
+  before returning, and when additional fallbacks remain after launch, register
+  an automatic async fallback plan for `thread.failed`: if the worker later
+  fails, the plugin stops it best-effort, reuses its checkout or worktree,
+  lazily rotates fallbacks under `round-robin-fallbacks`, chains `supersededBy`
+  across multi-hop retries, and only falls back to combined failure reporting
+  and review nudges if all fallbacks are exhausted. Pending async fallback plans
+  are cleaned up automatically when a worker becomes idle, is deleted or
+  archived, or when the plugin disposes.
+
+The orchestrator is told which model the retry used, and the contract's
+`workerBudget` summary stays bounded under `configure`'s 4096-character limit
+(capping long fallback lists with `+N more` and summarizing per-preset fallback
+chains or rotation overrides in one sentence) while telling the orchestrator
+not to redo failed work itself.
 
 The picker is BB's, not a copy: choosing a provider shows that provider's
 models, and one pick resolves provider, model, reasoning level and service tier
@@ -388,46 +428,76 @@ mismatch is logged.
 
 Provider discovery runs after plugin registration, so it cannot hold up BB's
 startup. Saved global and project worker choices remain available while the
-catalog loads or a read fails; failed reads retry every 30 seconds. Once a full
-catalog is available, effective worker, fallback and preset choices are
-validated and their model/provider pairs reconciled. Discovery does not rewrite
-the saved configuration. Pending queue batches also recover in the background
-after registration.
+catalog loads or a read fails; failed reads retry every 30 seconds. During
+save-time validation and delegation, a cache miss triggers an on-demand
+single-flight catalog refresh (preserving the cached catalog if the refresh
+fails, and notifying UI state only when the discovered catalog actually
+changes). Once a full catalog is available, effective worker, fallback and
+preset choices are validated and their model/provider pairs reconciled.
+Discovery does not rewrite the saved configuration. Pending queue batches also
+recover in the background after registration.
 
 `bb orchestrator-mode worker` prints the stored execution, sets it with
 `--provider`, `--model`, `--reasoning`, `--tier` and `--permission`, clears it
-with `--clear`, and manages the retry target with `--fallback-provider`,
-`--fallback-model`, `--fallback-permission` and `--clear-fallback`. Adding
-`--preset <name>` (`build`, `review`, or `research`) applies execution or
-fallback flags to that preset instead of the worker configuration:
-`worker --preset review --fallback-provider <id> --fallback-model <id> [--fallback-permission <mode>]`
-sets or patches that preset's fallback (creating the preset if it does not
-exist yet), and `worker --preset review --clear-fallback` clears only that
-preset's fallback while keeping its execution, other presets, worker execution
-and worker-level fallback (removing a fallback-only preset cleanly). `--clear`
-clears the execution and the worker-level fallback while keeping presets;
-`--clear-all` resets everything, presets included. Editing the provider, model,
-reasoning, tier, permission or fallback keeps presets (and editing a preset's
-execution keeps its fallback). Each flag changes one thing and leaves the rest
-alone: `worker --permission auto` keeps the provider and model already stored,
-and `worker --fallback-permission auto` (or with `--preset <name>`) keeps the
-retry target's own provider and model. The merged worker execution or fallback
-(worker-level or per-preset) must include both a provider and a model, because
-those two are what the pickers describe — a single `--fallback-*` flag may patch
-an existing fallback, while an incomplete patch when no fallback is stored fails
-with `invalid_fallback`. Conflicting flag combinations are refused:
-`--clear-all` with any other worker flag; `--clear` with any execution,
-fallback or preset flag; `--preset` with `--clear-preset`; `--clear-preset`
-with execution or fallback flags; and `--clear-fallback` with `--fallback-*`
-flags. Text output from `worker`, `status`, and `scope --project` includes both
-the worker-level fallback and any per-preset fallbacks; `worker --json` returns
-the stored shape including `presets.<name>.fallback`:
+with `--clear`, manages the fallback chain (up to 5 entries) with
+`--fallback-provider`, `--fallback-model`, `--fallback-permission`,
+`--add-fallback`, `--remove-fallback <index>` (1-based) and `--clear-fallback`,
+and sets or clears model rotation with
+`--rotation <sequential|round-robin|round-robin-fallbacks>` and
+`--clear-rotation`. Adding `--preset <name>` (`build`, `review`, or `research`)
+applies execution, fallback, or rotation flags to that preset instead of the
+worker configuration:
+- `--fallback-provider` / `--fallback-model` / `--fallback-permission` without
+  `--add-fallback` sets or patches entry 1 of the fallback chain (preserving
+  any subsequent entries), creating the preset if it does not exist yet;
+- `--add-fallback` appends a new complete fallback entry (requiring both
+  `--fallback-provider` and `--fallback-model`) up to 5 entries;
+- `--remove-fallback <index>` deletes the fallback at that 1-based index;
+- `--clear-fallback` clears the whole fallback chain (or only that preset's
+  fallback chain when paired with `--preset <name>`, removing a fallback-only
+  preset cleanly if nothing else remains);
+- `--rotation <mode>` / `--clear-rotation` sets or clears `modelRotation`
+  (worker-level or per-preset, removing a rotation-only preset if clearing
+  leaves it empty).
+
+`--clear` clears the worker execution, worker-level fallback chain, and
+worker-level rotation while keeping stored presets; `--clear-all` resets
+everything, presets included. Editing the provider, model, reasoning, tier,
+permission, fallback chain, or rotation keeps presets (and editing a preset's
+execution keeps its fallback chain and rotation). Each flag changes one thing
+and leaves the rest alone: `worker --permission auto` keeps the provider and
+model already stored, and `worker --fallback-permission auto` (or with
+`--preset <name>`) keeps entry 1's own provider and model. Every fallback entry
+must include both a provider and a model — a single `--fallback-*` flag may
+patch an existing entry 1, while an incomplete patch when no fallback is stored,
+an out-of-range or non-integer `--remove-fallback` index, or appending past 5
+fallbacks fails with `invalid_fallback`. Conflicting flag combinations are
+refused: `--clear-all` with any other worker flag; `--clear` with any
+execution, fallback, rotation, or preset flag; `--preset` with
+`--clear-preset`; `--clear-preset` with execution, fallback, or rotation flags;
+`--clear-fallback` with `--fallback-*`, `--add-fallback`, or
+`--remove-fallback`; `--add-fallback` with `--remove-fallback`;
+`--remove-fallback` with `--fallback-*`; and `--rotation` with
+`--clear-rotation`.
+
+Fallback chains are stored in a backwards-compatible canonical sparse format:
+`0` entries omits both `fallback` and `fallbacks`; `1` entry stores only
+`fallback`; `2..5` entries store `fallback` (mirrored to `fallbacks[0]`) plus
+`fallbacks`. Text output from `worker`, `status`, and `scope --project` shows
+numbered multi-fallback chains (`Fallback chain (N):`), non-default
+`Model rotation:`, and per-preset fallback chains and rotation overrides;
+`worker --json` returns the stored shape:
 
 ```json
 {
   "providerId": "codex",
   "model": "gpt-5.4",
   "fallback": { "providerId": "claude-code", "model": "claude-sonnet-4-6" },
+  "fallbacks": [
+    { "providerId": "claude-code", "model": "claude-sonnet-4-6" },
+    { "providerId": "codex", "model": "gpt-5.3-codex" }
+  ],
+  "modelRotation": "round-robin-fallbacks",
   "presets": {
     "review": {
       "providerId": "claude-code",
@@ -436,7 +506,8 @@ the stored shape including `presets.<name>.fallback`:
       "fallback": {
         "providerId": "claude-code",
         "model": "claude-haiku-4-5-20251001"
-      }
+      },
+      "modelRotation": "round-robin"
     }
   }
 }
@@ -490,38 +561,59 @@ supports, plus **Inherit** (or `Inherit (<mode>)`), and shows an inline warning
 when a stored value is unsupported by that provider. Changing the provider or
 model clamps an unsupported stored permission to the closest supported mode
 (`accept-edits` < `auto` < `full`) or clears it to **Inherit** when the new
-provider's capabilities are unknown. Each configured preset row under
-**Presets** also renders a nested **Fallback** control:
-- When the preset has no fallback of its own, it displays
-  `Uses worker fallback (<provider / model> or None)` with a **Set fallback**
-  button (disabled while the preset itself is inherited from Global in Project
-  scope).
-- When set, it renders catalog-backed provider and model selects (with no
-  reasoning or tier controls), a capability-aware fallback permission select
-  (whose **Inherit** option falls back to the preset's or worker's permission
-  mode), a `Retries keep this lane's reasoning (<reasoning>)` hint, and a
-  **Clear** button that removes only that preset's fallback. Preset fallbacks
-  always store only `providerId`, `model` and optional `permissionMode` across
-  every write path (Settings, RPC, and CLI), omitting `reasoningLevel` and
-  `serviceTier` so retries keep the lane's reasoning.
-  Editing the preset's model, permission or top-level execution preserves its
-  fallback; clicking **Default** on the preset removes the preset and its
-  fallback together. A preset that stores only a fallback shows a hint noting
-  that it runs on the worker execution with only its fallback set.
+provider's capabilities are unknown. Under **Retry a failed worker**, selecting
+**Retry** renders an ordered fallback list (up to 5 entries): multi-entry chains
+show `#1`, `#2`, … ranks with reorder (`↑`/`↓`) and **Remove** buttons, a
+**+ Add fallback** button (replaced by `Maximum 5 fallbacks reached` at 5), and
+inline warnings if an incomplete saved fallback override is present so it
+remains visible and clearable. Below it, **Model rotation** selects
+**Sequential**, **Round-robin all**, or **Round-robin fallbacks** (in Project
+scope, with `Inherit (<mode>)` / `Inherit global`, **Inherited from Global**,
+and `overrides Global` indicators).
+
+Each configured preset row under **Presets** also renders nested **Fallback**
+and **Rotation** controls:
+- When the preset has no fallback chain of its own, it displays
+  `Uses worker fallback (<provider / model> or None)` (or
+  `Uses worker fallbacks (<a → b>)` for a multi-entry worker chain) with a
+  **Set fallback** button (disabled while the preset itself is inherited from
+  Global in Project scope).
+- When set, it renders an ordered list of up to 5 catalog-backed provider and
+  model selects (with no reasoning or tier controls), a capability-aware
+  fallback permission select per row (whose **Inherit** option falls back to the
+  preset's or worker's permission mode), reorder (`↑`/`↓`) and **Remove** buttons
+  for multi-entry chains, a **+ Add fallback** button (up to 5, showing
+  `Maximum 5 fallbacks reached` at the cap), a
+  `Retries keep this lane's reasoning (<reasoning>)` hint, inline warnings if
+  any saved fallback is incomplete, and a **Clear** button that removes only
+  that preset's fallback chain. Preset fallbacks always store only
+  `providerId`, `model` and optional `permissionMode` across every write path
+  (Settings, RPC, and CLI), omitting `reasoningLevel` and `serviceTier` so
+  retries keep the lane's reasoning.
+- Below the preset fallback list, **Rotation** chooses `Inherit (<mode>)` (the
+  effective worker rotation) or an explicit mode (**Sequential**,
+  **Round-robin all**, **Round-robin fallbacks**). Editing the preset's model,
+  permission, or top-level execution preserves its fallback chain and rotation;
+  clicking **Default** on the preset removes the preset together with its
+  fallback chain and rotation. Presets that store only a fallback, only
+  rotation, or both show an inline hint noting that they run on the worker
+  execution with only those overrides set.
 - Newly created **Review** and **Research** presets — and their fallbacks when
-  created via **Set fallback** — use the provider's least-privileged supported
-  mode (`accept-edits` < `auto` < `full`), or **Inherit** when capabilities are
-  unknown (while **Build**, its fallback, worker execution and worker fallback
-  start at the machine's permission ceiling, clamped if unsupported).
+  created via **Set fallback** or **+ Add fallback** — use the provider's
+  least-privileged supported mode (`accept-edits` < `auto` < `full`), or
+  **Inherit** when capabilities are unknown (while **Build**, its fallbacks,
+  worker execution and worker fallbacks start at the machine's permission
+  ceiling, clamped if unsupported).
 - Clicking **Default** on the last remaining preset in Global scope clears it.
-  In Project scope, inherited Global worker execution, fallback and presets
-  (including an inherited Global preset's fallback) are shown as **Inherited
-  from Global** (with **Inherit global** on the worker fallback row and disabled
-  controls on inherited presets), while edits save only that project's own
-  overrides (such as `presets.<name>.fallback`). Because a project preset
-  replaces the Global preset of the same kind, a project preset without its own
-  fallback shows `Uses worker fallback (...)` rather than inheriting the Global
-  preset's fallback.
+  In Project scope, inherited Global worker execution, fallback chain, rotation,
+  and presets (including an inherited Global preset's fallback chain and
+  rotation) are shown as **Inherited from Global** (with **Inherit global** on
+  the worker fallback and rotation rows and disabled controls on inherited
+  presets), while edits save only that project's own overrides. Because a
+  project preset replaces the Global preset of the same kind as a whole, a
+  project preset without its own fallback chain shows `Uses worker fallback (...)`
+  (or `Uses worker fallbacks (...)`) and without its own rotation inherits the
+  effective worker rotation rather than the Global preset's values.
 
 > [!NOTE]
 > Provider `pi` supports only the `full` permission mode, so read-only presets
@@ -708,11 +800,11 @@ bb orchestrator-mode off
 | `delegate --task <brief> [--title <title>] [--provider <id>] [--model <id>] [--no-wait] [--timeout <seconds>] [--hidden] [--workspace shared\|worktree] [--thread <id>] [--json]` | Run the same delegation action, with optional worker pins, when the native tool is unavailable. |
 | `on [--thread <id>] [--enforcement instruct\|guard\|block] [--json]` | Enable the thread, with an optional enforcement override. |
 | `off [--thread <id>] [--json]` | Disable the thread and clear its enforcement override. |
-| `scope [--global \| --project <id>] [--enforcement <level>] [--read-commands on\|off] [--child-messages queued\|immediate] [--max-nudges <n>] [--max-parallel <n>] [--max-per-turn <n>] [--contract-preset <standard\|review-heavy\|delegate-only>] [--model-policy pinned\|flexible] [--retention <policy>] [--worker-workspace <shared\|worktree\|mixed>] [--orchestrator-subagents read-only\|all\|none] [--worker-subagents blocked\|allowed] [--worker-provider <id>] [--worker-model <id>] [--clear-worker] [--rules <text>] [--clear-rules] [--inherit <key>] [--inherit-all] [--json]` | With `--global`, read or write the record every project inherits (settings only; the worker execution and rules have their own commands). With `--project`, read or write that project's overrides: settings, worker execution (`--clear-worker` clears execution and fallback while keeping project presets) and appended rules. Without either, list every project that has any. |
+| `scope [--global \| --project <id>] [--enforcement <level>] [--read-commands on\|off] [--child-messages queued\|immediate] [--max-nudges <n>] [--max-parallel <n>] [--max-per-turn <n>] [--contract-preset <standard\|review-heavy\|delegate-only>] [--model-policy pinned\|flexible] [--retention <policy>] [--worker-workspace <shared\|worktree\|mixed>] [--orchestrator-subagents read-only\|all\|none] [--worker-subagents blocked\|allowed] [--worker-provider <id>] [--worker-model <id>] [--clear-worker] [--rules <text>] [--clear-rules] [--inherit <key>] [--inherit-all] [--json]` | With `--global`, read or write the record every project inherits (settings only; the worker execution and rules have their own commands). With `--project`, read or write that project's overrides: settings, worker execution (`--clear-worker` clears execution, fallback chain, and rotation override while keeping project presets) and appended rules. Without either, list every project that has any. |
 | `contract [--thread <id>] [--rules <text>] [--clear-rules] [--json]` | Print the exact instructions this thread receives, or set and clear the project rules appended to them. |
 | `violations [--thread <id>] [--clear] [--json]` | List violations, or clear them and reset correction counters. |
 | `default [on\|off] [--json]` | Show or set the default for new threads. |
-| `worker [--provider <id>] [--model <id>] [--reasoning <level>] [--tier <default\|fast>] [--permission <mode>] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-permission <mode>] [--clear-fallback] [--preset <name>] [--clear-preset <name>] [--clear] [--clear-all] [--json]` | Show, set or clear (`--clear` keeps presets; `--clear-all` resets everything) the execution every delegated worker defaults to, the provider, model and access a failed worker is retried on (worker-level or per-preset), and the named execution presets. With `--preset`, execution or fallback flags (`--fallback-provider`, `--fallback-model`, `--fallback-permission`, `--clear-fallback`) apply to that named preset instead of to the worker configuration (the merged fallback must include both `--fallback-provider` and `--fallback-model`, so a single `--fallback-*` flag can patch an existing fallback while an incomplete patch with no stored fallback fails with `invalid_fallback`). Refuses conflicting flag combinations. |
+| `worker [--provider <id>] [--model <id>] [--reasoning <level>] [--tier <default\|fast>] [--permission <mode>] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-permission <mode>] [--add-fallback] [--remove-fallback <index>] [--clear-fallback] [--rotation <sequential\|round-robin\|round-robin-fallbacks>] [--clear-rotation] [--preset <name>] [--clear-preset <name>] [--clear] [--clear-all] [--json]` | Show, set or clear (`--clear` clears worker execution, fallback chain, and rotation while keeping presets; `--clear-all` resets everything) the execution every delegated worker defaults to, the ordered fallback chain (up to 5 entries, worker-level or per-preset), model rotation (`sequential`, `round-robin`, `round-robin-fallbacks`), and named execution presets. With `--preset`, execution, fallback (`--fallback-*`, `--add-fallback`, `--remove-fallback <1-based-index>`, `--clear-fallback`), and rotation (`--rotation`, `--clear-rotation`) flags apply to that named preset. `--fallback-*` without `--add-fallback` sets/patches entry 1; `--add-fallback` appends a new complete entry up to 5; `--remove-fallback` removes a 1-based index. Refuses incomplete pairs, out-of-range indices, overflow past 5, and conflicting flag combinations. |
 
 `--thread` (alias `-t`) defaults to the thread running the command. In an
 ordinary terminal, provide a thread ID for thread commands. `delegate` requires

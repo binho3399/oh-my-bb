@@ -36,6 +36,10 @@ import {
   ENFORCEMENT_DESCRIPTIONS,
   ENFORCEMENT_LEVELS,
   INSTRUCTION_LIMIT,
+  MAX_FALLBACKS,
+  MODEL_ROTATION_DESCRIPTIONS,
+  MODEL_ROTATION_LABELS,
+  MODEL_ROTATION_MODES,
   ORCHESTRATOR_SUBAGENT_POLICIES,
   ORCHESTRATOR_SUBAGENT_POLICY_DESCRIPTIONS,
   PERMISSION_MODES,
@@ -47,14 +51,17 @@ import {
   WORKER_SUBAGENT_POLICY_DESCRIPTIONS,
   WORKER_WORKSPACE_DESCRIPTIONS,
   WORKER_WORKSPACES,
+  canonicalFallbackFields,
   cleanPresets,
   executionFields,
   extractProviderPermissionModes,
-  fallbackFor,
+  fallbacksFor,
   isNonEmptyExecution,
   isOneOf,
-  presetFallbackFields,
+  modelRotationFor,
+  normalizeFallbacks,
   type EnforcementLevel,
+  type ModelRotationMode,
   type PermissionMode,
   type Violation,
   type WorkerConfig,
@@ -852,12 +859,27 @@ function ScopeSettings() {
     }
   }, [draft, rpc, scope]);
 
-  // A fallback that lost the ids an uninstalled provider can take with it is kept as
-  // none, the way the server drops half a retry target instead of retrying on it.
-  const ownFallback = completeExecution(workerOwn?.fallback ?? null);
-  const effectiveFallback = completeExecution(workerEffective?.fallback ?? null);
-  const shownFallback = ownFallback ?? effectiveFallback;
-  const fallbackInherited = scope !== null && ownFallback === null && effectiveFallback !== null;
+  // Fallbacks that lost the ids an uninstalled provider can take with it are
+  // tracked separately so partial overrides remain visible and clearable.
+  const ownFallbacksRaw = normalizeFallbacks(workerOwn ?? undefined, false);
+  const ownFallbacks = ownFallbacksRaw
+    .map(completeExecution)
+    .filter((entry): entry is CompleteExecution => entry !== null);
+  const hasOwnFallbacks = ownFallbacksRaw.length > 0;
+  const hasPartialWorkerFallback = ownFallbacksRaw.length > ownFallbacks.length;
+  const effectiveFallbacks = normalizeFallbacks(workerEffective ?? undefined, false)
+    .map(completeExecution)
+    .filter((entry): entry is CompleteExecution => entry !== null);
+  const shownFallbacks = ownFallbacks.length > 0 ? ownFallbacks : effectiveFallbacks;
+  const fallbackInherited =
+    scope !== null && !hasOwnFallbacks && effectiveFallbacks.length > 0;
+  const fallbackEditable =
+    !fallbackInherited && !(hasOwnFallbacks && ownFallbacks.length === 0);
+
+  const ownWorkerRotation = isOneOf(MODEL_ROTATION_MODES, workerOwn?.modelRotation)
+    ? workerOwn.modelRotation
+    : undefined;
+  const effectiveWorkerRotation = modelRotationFor(workerEffective ?? undefined, undefined);
 
   const commitNumber = useCallback(
     (key: NumberSettingKey) => {
@@ -1268,7 +1290,7 @@ function ScopeSettings() {
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <ProviderModelPicker
             value={selectionOf(shownExecution)}
-            disabled={busy || executionInherited}
+            disabled={loading || busy || executionInherited}
             className="h-8 max-w-full"
             onChange={(next) => {
               const permissionMode = reconcilePermissionMode(
@@ -1283,7 +1305,7 @@ function ScopeSettings() {
             providerId={shownExecution.providerId}
             value={shownExecution.permissionMode}
             supportedModes={providerModes[shownExecution.providerId]}
-            disabled={busy || executionInherited}
+            disabled={loading || busy || executionInherited}
             onChange={(permissionMode) =>
               void save(
                 replaceExecution(
@@ -1320,93 +1342,284 @@ function ScopeSettings() {
           <p className="mt-0.5 text-xs leading-snug text-subtle-foreground/75">
             {fallbackInherited
               ? "Inherited from Global. Choose Retry to override for this project."
-              : ownFallback === null
+              : !hasOwnFallbacks
                 ? "A failure comes back to the orchestrator to re-delegate."
-                : "The same brief runs once more on the provider, model and access below."}
+                : ownFallbacks.length === 0
+                  ? "An incomplete fallback override is saved without a provider and model."
+                  : ownFallbacks.length === 1
+                    ? "The same brief runs once more on the provider, model and access below."
+                    : "The same brief retries along the ordered fallback chain below."}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Worker fallback">
           <Button
-            variant={ownFallback === null ? "secondary" : "ghost"}
+            variant={!hasOwnFallbacks ? "secondary" : "ghost"}
             size="sm"
-            aria-pressed={ownFallback === null}
+            aria-pressed={!hasOwnFallbacks}
             disabled={loading || busy}
             className="h-7 px-2 text-xs"
             onClick={() => {
-              if (ownFallback !== null) void save(dropFallback(workerOwn));
+              if (hasOwnFallbacks) void save(dropFallback(workerOwn));
             }}
           >
             {scope === null ? "Report" : "Inherit global"}
           </Button>
           <Button
-            variant={ownFallback === null ? "ghost" : "secondary"}
+            variant={hasOwnFallbacks ? "secondary" : "ghost"}
             size="sm"
-            aria-pressed={ownFallback !== null}
+            aria-pressed={hasOwnFallbacks}
             disabled={loading || busy}
             className="h-7 px-2 text-xs"
-            onClick={() =>
-              void save(seed().then((chosen) => ({ ...workerOwn, fallback: chosen })))
-            }
+            onClick={() => {
+              if (ownFallbacks.length === 0) {
+                void save(seed().then((chosen) => replaceWorkerFallbacks(workerOwn, [chosen])));
+              }
+            }}
           >
             Retry
           </Button>
         </div>
       </div>
 
-      {shownFallback === null ? null : (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <ProviderModelPicker
-            value={selectionOf(shownFallback)}
-            disabled={busy || fallbackInherited}
-            className="h-8 max-w-full"
-            onChange={(next) => {
-              const permissionMode = reconcilePermissionMode(
-                ownFallback?.permissionMode,
-                providerModes[next.providerId],
-                next.providerId !== ownFallback?.providerId,
-              );
-              void save({
-                ...workerOwn,
-                fallback: withPermissionMode(next, permissionMode),
-              });
-            }}
-          />
-          <WorkerPermissionControl
-            providerId={shownFallback.providerId}
-            value={shownFallback.permissionMode}
-            inheritedValue={effectiveExecution?.permissionMode}
-            supportedModes={providerModes[shownFallback.providerId]}
-            disabled={busy || fallbackInherited}
-            onChange={(permissionMode) =>
-              void save({
-                ...workerOwn,
-                fallback: withPermissionMode(
-                  executionFields(ownFallback ?? shownFallback),
-                  permissionMode,
-                ),
-              })
-            }
-          />
-          {unavailableProviderBadge(shownFallback.providerId, fallbackCatalog) ? (
-            <span
-              className="text-xs text-amber-500"
-              data-testid="worker-fallback-unavailable"
-            >
-              {unavailableProviderBadge(shownFallback.providerId, fallbackCatalog)}
-            </span>
-          ) : null}
-          {fallbackInherited ? (
-            <span
-              className="text-xs text-subtle-foreground/75"
-              data-testid="worker-fallback-inherited"
-            >
-              Inherited from Global
-            </span>
-          ) : scope !== null && ownFallback !== null ? (
-            <span className="text-xs text-subtle-foreground/75">overrides Global</span>
+      {hasPartialWorkerFallback && !fallbackInherited ? (
+        <p className="mt-2 text-xs text-amber-500" data-testid="worker-fallback-partial">
+          {ownFallbacks.length === 0
+            ? scope === null
+              ? "An incomplete fallback is saved without a provider and model; press Retry to replace it or Report to clear it."
+              : "An incomplete project fallback override is saved without a provider and model; press Retry to replace it or Inherit global to clear it."
+            : scope === null
+              ? "One or more saved fallbacks are incomplete and hidden; editing the chain replaces them, or press Report to clear."
+              : "One or more saved fallbacks are incomplete and hidden; editing the chain replaces them, or press Inherit global to clear."}
+        </p>
+      ) : null}
+
+      {shownFallbacks.length === 0 ? null : (
+        <div className="mt-2 flex flex-col gap-2" data-testid="worker-fallback-list">
+          {shownFallbacks.map((fallback, index) => {
+            const unavailable = unavailableProviderBadge(fallback.providerId, fallbackCatalog);
+            return (
+              <div
+                key={index}
+                className="flex flex-wrap items-center gap-2"
+                data-testid={`worker-fallback-row-${index}`}
+              >
+                {shownFallbacks.length > 1 ? (
+                  <span
+                    className="w-6 shrink-0 text-xs font-medium text-subtle-foreground/75"
+                    data-testid={`worker-fallback-${index}-rank`}
+                  >
+                    #{index + 1}
+                  </span>
+                ) : null}
+                <ProviderModelPicker
+                  value={selectionOf(fallback)}
+                  disabled={loading || busy || !fallbackEditable}
+                  className="h-8 max-w-full"
+                  onChange={(next) => {
+                    if (!fallbackEditable) return;
+                    const current = ownFallbacks[index] ?? fallback;
+                    const permissionMode = reconcilePermissionMode(
+                      current.permissionMode,
+                      providerModes[next.providerId],
+                      next.providerId !== current.providerId,
+                    );
+                    const updated = ownFallbacks.map((entry, i) =>
+                      i === index ? withPermissionMode(next, permissionMode) : entry,
+                    );
+                    void save(replaceWorkerFallbacks(workerOwn, updated));
+                  }}
+                />
+                <WorkerPermissionControl
+                  providerId={fallback.providerId}
+                  value={fallback.permissionMode}
+                  inheritedValue={effectiveExecution?.permissionMode}
+                  supportedModes={providerModes[fallback.providerId]}
+                  disabled={loading || busy || !fallbackEditable}
+                  ariaLabel={index === 0 ? undefined : `Fallback ${index + 1} permission mode`}
+                  onChange={(permissionMode) => {
+                    if (!fallbackEditable) return;
+                    const updated = ownFallbacks.map((entry, i) =>
+                      i === index
+                        ? withPermissionMode(executionFields(entry), permissionMode)
+                        : entry,
+                    );
+                    void save(replaceWorkerFallbacks(workerOwn, updated));
+                  }}
+                />
+                {unavailable ? (
+                  <span
+                    className="text-xs text-amber-500"
+                    data-testid={
+                      index === 0
+                        ? "worker-fallback-unavailable"
+                        : `worker-fallback-${index}-unavailable`
+                    }
+                  >
+                    {unavailable}
+                  </span>
+                ) : null}
+                {fallbackEditable && shownFallbacks.length > 1 ? (
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Move fallback ${index + 1} up`}
+                      disabled={loading || busy || index === 0}
+                      className="h-7 px-1.5 text-xs"
+                      onClick={() =>
+                        void save(
+                          replaceWorkerFallbacks(
+                            workerOwn,
+                            moveItem(ownFallbacks, index, index - 1),
+                          ),
+                        )
+                      }
+                    >
+                      ↑
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Move fallback ${index + 1} down`}
+                      disabled={loading || busy || index === shownFallbacks.length - 1}
+                      className="h-7 px-1.5 text-xs"
+                      onClick={() =>
+                        void save(
+                          replaceWorkerFallbacks(
+                            workerOwn,
+                            moveItem(ownFallbacks, index, index + 1),
+                          ),
+                        )
+                      }
+                    >
+                      ↓
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Remove fallback ${index + 1}`}
+                      disabled={loading || busy}
+                      className="h-7 px-1.5 text-xs"
+                      onClick={() =>
+                        void save(
+                          replaceWorkerFallbacks(
+                            workerOwn,
+                            ownFallbacks.filter((_, i) => i !== index),
+                          ),
+                        )
+                      }
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                ) : null}
+                {index === 0 && fallbackInherited ? (
+                  <span
+                    className="text-xs text-subtle-foreground/75"
+                    data-testid="worker-fallback-inherited"
+                  >
+                    Inherited from Global
+                  </span>
+                ) : index === 0 && scope !== null && hasOwnFallbacks ? (
+                  <span className="text-xs text-subtle-foreground/75">overrides Global</span>
+                ) : null}
+              </div>
+            );
+          })}
+          {fallbackEditable && ownFallbacks.length > 0 ? (
+            <div className="flex items-center gap-2">
+              {ownFallbacks.length < MAX_FALLBACKS ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Add worker fallback"
+                  data-testid="worker-fallback-add"
+                  disabled={loading || busy}
+                  className="h-7 px-2 text-xs"
+                  onClick={() =>
+                    void save(
+                      seed().then((chosen) =>
+                        replaceWorkerFallbacks(workerOwn, [...ownFallbacks, chosen]),
+                      ),
+                    )
+                  }
+                >
+                  + Add fallback
+                </Button>
+              ) : (
+                <span
+                  className="text-xs text-subtle-foreground/75"
+                  data-testid="worker-fallback-max-reached"
+                >
+                  Maximum {MAX_FALLBACKS} fallbacks reached
+                </span>
+              )}
+            </div>
           ) : null}
         </div>
       )}
+
+      <div className="mt-3 border-t border-border/60 pt-3">
+        <SettingRow
+          label="Model rotation"
+          hint={
+            <>
+              How delegations pick and retry across the primary model and its fallback chain.
+              <OptionHelp>
+                {MODEL_ROTATION_MODES.map((mode) => (
+                  <OptionLine
+                    key={mode}
+                    label={MODEL_ROTATION_LABELS[mode]}
+                    help={MODEL_ROTATION_DESCRIPTIONS[mode]}
+                  />
+                ))}
+              </OptionHelp>
+            </>
+          }
+        >
+          <select
+            aria-label="Worker model rotation"
+            data-testid="worker-model-rotation"
+            value={
+              scope === null ? (ownWorkerRotation ?? "sequential") : (ownWorkerRotation ?? "")
+            }
+            disabled={loading || busy}
+            className="h-7 shrink-0 rounded-md border border-border/60 bg-card px-1.5 text-xs"
+            onChange={(event) => {
+              const next = event.target.value;
+              if (next === "") {
+                void save(replaceWorkerRotation(workerOwn, undefined));
+              } else if (isOneOf(MODEL_ROTATION_MODES, next)) {
+                void save(replaceWorkerRotation(workerOwn, next));
+              }
+            }}
+          >
+            {scope === null ? null : (
+              <option value="">
+                {ownWorkerRotation === undefined
+                  ? `Inherit (${MODEL_ROTATION_LABELS[effectiveWorkerRotation]})`
+                  : "Inherit global"}
+              </option>
+            )}
+            {MODEL_ROTATION_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {MODEL_ROTATION_LABELS[mode]}
+              </option>
+            ))}
+          </select>
+          {scope !== null && ownWorkerRotation === undefined ? (
+            <span
+              className="shrink-0 text-xs text-subtle-foreground/75"
+              data-testid="worker-model-rotation-inherited"
+            >
+              Inherited from Global
+            </span>
+          ) : scope !== null && ownWorkerRotation !== undefined ? (
+            <span className="shrink-0 text-xs text-subtle-foreground/75">overrides Global</span>
+          ) : null}
+        </SettingRow>
+      </div>
+
       <div className="mt-3 border-t border-border/60 pt-3">
         <div className="text-sm font-medium">Presets</div>
         <p className="mt-0.5 text-xs leading-snug text-subtle-foreground/75">
@@ -1427,13 +1640,18 @@ function ScopeSettings() {
             const shownComplete = ownComplete ?? effectiveComplete;
             const presetInherited = scope !== null && ownPreset === null && effectivePreset !== null;
             // Project presets replace Global presets of the same kind as a whole,
-            // fallback included, so a preset's fallback is inherited only when the
-            // preset itself is inherited.
-            const shownPresetFallbackRaw = isNonEmptyExecution(shownPreset?.fallback)
-              ? shownPreset.fallback
-              : null;
-            const inheritedFallback = fallbackFor(workerEffective ?? undefined, name);
-            const inheritedFallbackName = describeExecution(inheritedFallback);
+            // fallback and rotation included, so a preset's fallback/rotation is
+            // inherited only when the preset itself is inherited.
+            const shownPresetFallbacksRaw = normalizeFallbacks(shownPreset ?? undefined, true);
+            const shownPresetFallbacksComplete = shownPresetFallbacksRaw
+              .map(completeExecution)
+              .filter((entry): entry is CompleteExecution => entry !== null);
+            const hasPartialPresetFallback =
+              shownPresetFallbacksRaw.length > shownPresetFallbacksComplete.length;
+            const shownPresetRotation = isOneOf(MODEL_ROTATION_MODES, shownPreset?.modelRotation)
+              ? shownPreset.modelRotation
+              : undefined;
+            const inheritedWorkerFallbacks = fallbacksFor(workerEffective ?? undefined, undefined);
             return (
               <div key={name} className="flex flex-col gap-1.5" data-testid={`worker-preset-${name}`}>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1480,15 +1698,25 @@ function ScopeSettings() {
                     <span className="text-xs text-subtle-foreground/75">
                       {shownPreset === null
                         ? hint
-                        : !isNonEmptyExecution(shownPreset) && shownPresetFallbackRaw !== null
+                        : !isNonEmptyExecution(shownPreset) &&
+                            shownPresetFallbacksRaw.length > 0 &&
+                            shownPresetRotation === undefined
                           ? "Runs on the worker execution; only its fallback is set."
-                          : "Saved without a provider and model; press Set to choose them, or Default to clear it."}
+                          : !isNonEmptyExecution(shownPreset) &&
+                              shownPresetFallbacksRaw.length === 0 &&
+                              shownPresetRotation !== undefined
+                            ? "Runs on the worker execution; only its rotation is set."
+                            : !isNonEmptyExecution(shownPreset) &&
+                                shownPresetFallbacksRaw.length > 0 &&
+                                shownPresetRotation !== undefined
+                              ? "Runs on the worker execution; only its fallback and rotation are set."
+                              : "Saved without a provider and model; press Set to choose them, or Default to clear it."}
                     </span>
                   ) : (
                     <>
                       <ProviderModelPicker
                         value={selectionOf(shownComplete)}
-                        disabled={busy || presetInherited}
+                        disabled={loading || busy || presetInherited}
                         className="h-8 max-w-full"
                         onChange={(next) => {
                           const permissionMode = reconcilePermissionMode(
@@ -1510,7 +1738,7 @@ function ScopeSettings() {
                         value={shownComplete.permissionMode}
                         inheritedValue={effectiveExecution?.permissionMode}
                         supportedModes={providerModes[shownComplete.providerId]}
-                        disabled={busy || presetInherited}
+                        disabled={loading || busy || presetInherited}
                         onChange={(permissionMode) =>
                           void save(
                             replacePresetExecution(
@@ -1546,37 +1774,119 @@ function ScopeSettings() {
                   )}
                 </div>
                 {shownPreset === null ? null : (
-                  <PresetFallbackRow
-                    name={name}
-                    fallbackRaw={shownPresetFallbackRaw}
-                    inherited={presetInherited}
-                    inheritedFallbackName={inheritedFallbackName}
-                    inheritedPermissionMode={
-                      shownComplete?.permissionMode ?? effectiveExecution?.permissionMode
-                    }
-                    effectiveLaneReasoning={
-                      shownPreset.reasoningLevel ?? workerEffective?.reasoningLevel ?? "default"
-                    }
-                    catalog={fallbackCatalog}
-                    providerModes={providerModes}
-                    loading={loading}
-                    busy={busy}
-                    onSet={() =>
-                      void save(
-                        seed(name === "review" || name === "research").then((chosen) =>
-                          replacePresetFallback(workerOwn, name, chosen, scope === null),
-                        ),
-                      )
-                    }
-                    onClear={() =>
-                      void save(replacePresetFallback(workerOwn, name, undefined, scope === null))
-                    }
-                    onChange={(nextFallback) =>
-                      void save(
-                        replacePresetFallback(workerOwn, name, nextFallback, scope === null),
-                      )
-                    }
-                  />
+                  <>
+                    <PresetFallbackSection
+                      name={name}
+                      scope={scope}
+                      fallbacks={shownPresetFallbacksComplete}
+                      hasPartialFallback={hasPartialPresetFallback}
+                      inherited={presetInherited}
+                      inheritedWorkerFallbacks={inheritedWorkerFallbacks}
+                      inheritedPermissionMode={
+                        shownComplete?.permissionMode ?? effectiveExecution?.permissionMode
+                      }
+                      effectiveLaneReasoning={
+                        shownPreset.reasoningLevel ?? workerEffective?.reasoningLevel ?? "default"
+                      }
+                      catalog={fallbackCatalog}
+                      providerModes={providerModes}
+                      loading={loading}
+                      busy={busy}
+                      onSet={() =>
+                        void save(
+                          seed(name === "review" || name === "research").then((chosen) =>
+                            replacePresetFallbacks(workerOwn, name, [chosen], scope === null),
+                          ),
+                        )
+                      }
+                      onAdd={() =>
+                        void save(
+                          seed(name === "review" || name === "research").then((chosen) =>
+                            replacePresetFallbacks(
+                              workerOwn,
+                              name,
+                              [...shownPresetFallbacksComplete, chosen],
+                              scope === null,
+                            ),
+                          ),
+                        )
+                      }
+                      onClear={() =>
+                        void save(replacePresetFallbacks(workerOwn, name, [], scope === null))
+                      }
+                      onChange={(index, nextFallback) =>
+                        void save(
+                          replacePresetFallbacks(
+                            workerOwn,
+                            name,
+                            shownPresetFallbacksComplete.map((entry, i) =>
+                              i === index ? nextFallback : entry,
+                            ),
+                            scope === null,
+                          ),
+                        )
+                      }
+                      onMove={(fromIndex, toIndex) =>
+                        void save(
+                          replacePresetFallbacks(
+                            workerOwn,
+                            name,
+                            moveItem(shownPresetFallbacksComplete, fromIndex, toIndex),
+                            scope === null,
+                          ),
+                        )
+                      }
+                      onRemove={(index) =>
+                        void save(
+                          replacePresetFallbacks(
+                            workerOwn,
+                            name,
+                            shownPresetFallbacksComplete.filter((_, i) => i !== index),
+                            scope === null,
+                          ),
+                        )
+                      }
+                    />
+                    <div className="ml-4 flex flex-wrap items-center gap-2 border-l border-border/50 pl-3">
+                      <span className="w-12 shrink-0 text-xs text-subtle-foreground/75">
+                        Rotation
+                      </span>
+                      <select
+                        aria-label={`Model rotation for ${name}`}
+                        data-testid={`worker-preset-${name}-rotation`}
+                        value={shownPresetRotation ?? ""}
+                        disabled={loading || busy || presetInherited}
+                        className="h-7 shrink-0 rounded-md border border-border/60 bg-card px-1.5 text-xs"
+                        onChange={(event) => {
+                          const next = event.target.value;
+                          if (next === "") {
+                            void save(
+                              replacePresetRotation(workerOwn, name, undefined, scope === null),
+                            );
+                          } else if (isOneOf(MODEL_ROTATION_MODES, next)) {
+                            void save(replacePresetRotation(workerOwn, name, next, scope === null));
+                          }
+                        }}
+                      >
+                        <option value="">
+                          Inherit ({MODEL_ROTATION_LABELS[effectiveWorkerRotation]})
+                        </option>
+                        {MODEL_ROTATION_MODES.map((mode) => (
+                          <option key={mode} value={mode}>
+                            {MODEL_ROTATION_LABELS[mode]}
+                          </option>
+                        ))}
+                      </select>
+                      {presetInherited && shownPresetRotation !== undefined ? (
+                        <span
+                          className="text-xs text-subtle-foreground/75"
+                          data-testid={`worker-preset-${name}-rotation-inherited`}
+                        >
+                          Inherited from Global
+                        </span>
+                      ) : null}
+                    </div>
+                  </>
                 )}
               </div>
             );
@@ -1780,16 +2090,222 @@ function WorkerPermissionControl({
 }
 
 /**
- * Nested fallback row under one configured preset: shows either the inherited
- * worker-level fallback (or None) with a Set fallback action, or catalog-backed
- * provider/model selects (with no reasoning or tier controls), permission
- * control, reasoning-inheritance hint, and Clear action.
+ * One entry in a preset's ordered fallback chain: catalog-backed provider and
+ * model selects (no reasoning or tier controls), permission control, inline
+ * status markers, and optional reorder/remove actions when 2+ entries exist.
  */
-function PresetFallbackRow({
+function PresetFallbackItemRow({
   name,
-  fallbackRaw,
+  index,
+  total,
+  fallback,
   inherited,
-  inheritedFallbackName,
+  inheritedPermissionMode,
+  catalog,
+  providerModes,
+  loading,
+  busy,
+  unbackedProvider,
+  onUnbackedChange,
+  onChange,
+  onMove,
+  onRemove,
+  trailing,
+}: {
+  name: WorkerPresetName;
+  index: number;
+  total: number;
+  fallback: CompleteExecution;
+  inherited: boolean;
+  inheritedPermissionMode: PermissionMode | undefined;
+  catalog: FallbackCatalog;
+  providerModes: Record<string, readonly PermissionMode[]>;
+  loading: boolean;
+  busy: boolean;
+  unbackedProvider: string | null;
+  onUnbackedChange: (next: string | null) => void;
+  onChange: (next: WorkerExecution) => void;
+  onMove: (fromIndex: number, toIndex: number) => void;
+  onRemove: (index: number) => void;
+  trailing?: ReactNode;
+}) {
+  const activeProviderId = unbackedProvider ?? fallback.providerId;
+  const isUnbacked = unbackedProvider !== null;
+  const modelLoadFailed =
+    catalog.catalogLoadError || catalog.failedProviders[activeProviderId] === true;
+
+  const providerOptions = catalog.providers.some((entry) => entry.id === activeProviderId)
+    ? catalog.providers
+    : [{ id: activeProviderId, name: activeProviderId }, ...catalog.providers];
+  const providerModels = catalog.modelsByProvider[activeProviderId] ?? [];
+  const modelOptions = isUnbacked
+    ? []
+    : providerModels.some((entry) => entry.id === fallback.model)
+      ? providerModels
+      : [{ id: fallback.model, label: fallback.model, isDefault: false }, ...providerModels];
+
+  const providerAriaLabel =
+    index === 0 ? `Fallback provider for ${name}` : `Fallback ${index + 1} provider for ${name}`;
+  const modelAriaLabel =
+    index === 0 ? `Fallback model for ${name}` : `Fallback ${index + 1} model for ${name}`;
+  const permissionAriaLabel =
+    index === 0
+      ? `Fallback permission mode for ${name}`
+      : `Fallback ${index + 1} permission mode for ${name}`;
+  const unavailableTestId =
+    index === 0
+      ? `worker-preset-${name}-fallback-unavailable`
+      : `worker-preset-${name}-fallback-${index}-unavailable`;
+  const loadErrorTestId =
+    index === 0
+      ? `worker-preset-${name}-fallback-load-error`
+      : `worker-preset-${name}-fallback-${index}-load-error`;
+
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2"
+      data-testid={`worker-preset-${name}-fallback-row-${index}`}
+    >
+      {total > 1 ? (
+        <span
+          className="w-6 shrink-0 text-xs font-medium text-subtle-foreground/75"
+          data-testid={`worker-preset-${name}-fallback-${index}-rank`}
+        >
+          #{index + 1}
+        </span>
+      ) : null}
+      <select
+        aria-label={providerAriaLabel}
+        value={activeProviderId}
+        disabled={loading || busy || inherited}
+        className="h-8 shrink-0 rounded-md border border-border/60 bg-card px-2 text-xs"
+        onChange={(event) => {
+          const nextProviderId = event.target.value;
+          const models = catalog.modelsByProvider[nextProviderId] ?? [];
+          if (nextProviderId === fallback.providerId && isUnbacked) {
+            onUnbackedChange(null);
+            return;
+          }
+          if (models.length === 0) {
+            onUnbackedChange(nextProviderId);
+            return;
+          }
+          onUnbackedChange(null);
+          const nextModel = (models.find((entry) => entry.isDefault) ?? models[0])!.id;
+          const permissionMode = reconcilePermissionMode(
+            fallback.permissionMode,
+            providerModes[nextProviderId],
+            nextProviderId !== fallback.providerId,
+          );
+          onChange(
+            withPermissionMode({ providerId: nextProviderId, model: nextModel }, permissionMode),
+          );
+        }}
+      >
+        {providerOptions.map((provider) => (
+          <option key={provider.id} value={provider.id}>
+            {provider.name}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label={modelAriaLabel}
+        value={isUnbacked ? "" : fallback.model}
+        disabled={loading || busy || inherited || isUnbacked}
+        className="h-8 max-w-full rounded-md border border-border/60 bg-card px-2 text-xs"
+        onChange={(event) => {
+          if (!event.target.value) return;
+          onChange(
+            withPermissionMode(
+              { providerId: fallback.providerId, model: event.target.value },
+              fallback.permissionMode,
+            ),
+          );
+        }}
+      >
+        {isUnbacked ? (
+          <option value="">No models available</option>
+        ) : (
+          modelOptions.map((model) => (
+            <option key={model.id} value={model.id}>
+              {model.label}
+            </option>
+          ))
+        )}
+      </select>
+      <WorkerPermissionControl
+        providerId={activeProviderId}
+        value={fallback.permissionMode}
+        inheritedValue={inheritedPermissionMode}
+        supportedModes={providerModes[activeProviderId]}
+        disabled={loading || busy || inherited || isUnbacked}
+        ariaLabel={permissionAriaLabel}
+        onChange={(permissionMode) =>
+          onChange(withPermissionMode(executionFields(fallback), permissionMode))
+        }
+      />
+      {!isUnbacked && unavailableProviderBadge(fallback.providerId, catalog) !== null ? (
+        <span className="text-xs text-amber-500" data-testid={unavailableTestId}>
+          {unavailableProviderBadge(fallback.providerId, catalog)}
+        </span>
+      ) : null}
+      {modelLoadFailed ? (
+        <span className="text-xs text-amber-500" data-testid={loadErrorTestId}>
+          Could not load models for {activeProviderId}
+        </span>
+      ) : null}
+      {!inherited && total > 1 ? (
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`Move fallback ${index + 1} up for ${name}`}
+            disabled={loading || busy || index === 0}
+            className="h-7 px-1.5 text-xs"
+            onClick={() => onMove(index, index - 1)}
+          >
+            ↑
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`Move fallback ${index + 1} down for ${name}`}
+            disabled={loading || busy || index === total - 1}
+            className="h-7 px-1.5 text-xs"
+            onClick={() => onMove(index, index + 1)}
+          >
+            ↓
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={`Remove fallback ${index + 1} for ${name}`}
+            disabled={loading || busy}
+            className="h-7 px-1.5 text-xs"
+            onClick={() => onRemove(index)}
+          >
+            Remove
+          </Button>
+        </div>
+      ) : null}
+      {trailing}
+    </div>
+  );
+}
+
+/**
+ * Nested fallback section under one configured preset: shows either the
+ * inherited worker-level fallback summary (or None) with a Set fallback action,
+ * or 1..MAX_FALLBACKS ordered catalog-backed entries with reorder/remove/add/clear
+ * controls and the lane reasoning-inheritance hint.
+ */
+function PresetFallbackSection({
+  name,
+  scope,
+  fallbacks,
+  hasPartialFallback,
+  inherited,
+  inheritedWorkerFallbacks,
   inheritedPermissionMode,
   effectiveLaneReasoning,
   catalog,
@@ -1797,13 +2313,18 @@ function PresetFallbackRow({
   loading,
   busy,
   onSet,
+  onAdd,
   onClear,
   onChange,
+  onMove,
+  onRemove,
 }: {
   name: WorkerPresetName;
-  fallbackRaw: WorkerExecution | null;
+  scope: string | null;
+  fallbacks: readonly CompleteExecution[];
+  hasPartialFallback: boolean;
   inherited: boolean;
-  inheritedFallbackName: string | null;
+  inheritedWorkerFallbacks: readonly WorkerExecution[];
   inheritedPermissionMode: PermissionMode | undefined;
   effectiveLaneReasoning: string;
   catalog: FallbackCatalog;
@@ -1811,14 +2332,52 @@ function PresetFallbackRow({
   loading: boolean;
   busy: boolean;
   onSet: () => void;
+  onAdd: () => void;
   onClear: () => void;
-  onChange: (next: WorkerExecution) => void;
+  onChange: (index: number, next: WorkerExecution) => void;
+  onMove: (fromIndex: number, toIndex: number) => void;
+  onRemove: (index: number) => void;
 }) {
-  const fallbackComplete = completeExecution(fallbackRaw);
-  const [unbackedProvider, setUnbackedProvider] = useState<string | null>(null);
+  const [unbackedByIndex, setUnbackedByIndex] = useState<Record<number, string>>({});
+  const fallbacksSignature = fallbacks
+    .map((entry) => `${entry.providerId}\0${entry.model}\0${entry.permissionMode ?? ""}`)
+    .join("\n");
   useEffect(() => {
-    setUnbackedProvider(null);
-  }, [fallbackComplete?.providerId, fallbackComplete?.model, inherited]);
+    setUnbackedByIndex({});
+  }, [scope, inherited, fallbacksSignature]);
+
+  const setRowUnbacked = useCallback((rowIndex: number, next: string | null) => {
+    setUnbackedByIndex((prev) => {
+      if (next === null) {
+        if (!(rowIndex in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[rowIndex];
+        return copy;
+      }
+      return { ...prev, [rowIndex]: next };
+    });
+  }, []);
+
+  const handleClear = useCallback(() => {
+    setUnbackedByIndex({});
+    onClear();
+  }, [onClear]);
+
+  const handleMove = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      setUnbackedByIndex({});
+      onMove(fromIndex, toIndex);
+    },
+    [onMove],
+  );
+
+  const handleRemove = useCallback(
+    (removedIndex: number) => {
+      setUnbackedByIndex({});
+      onRemove(removedIndex);
+    },
+    [onRemove],
+  );
 
   const clearButton = (
     <Button
@@ -1827,51 +2386,85 @@ function PresetFallbackRow({
       disabled={loading || busy}
       aria-label={`Clear fallback for ${name}`}
       className="h-7 px-2 text-xs"
-      onClick={() => {
-        setUnbackedProvider(null);
-        onClear();
-      }}
+      onClick={handleClear}
     >
       Clear
     </Button>
   );
 
-  const activeProviderId = unbackedProvider ?? fallbackComplete?.providerId ?? null;
-  const isUnbacked = unbackedProvider !== null;
-  const modelLoadFailed =
-    activeProviderId !== null &&
-    (catalog.catalogLoadError || catalog.failedProviders[activeProviderId] === true);
+  const inheritedWorkerNames = inheritedWorkerFallbacks
+    .map(describeExecution)
+    .filter((entry): entry is string => entry !== null);
+  const inheritedSummary =
+    inheritedWorkerNames.length === 0
+      ? "Uses worker fallback (None)"
+      : inheritedWorkerNames.length === 1
+        ? `Uses worker fallback (${inheritedWorkerNames[0]})`
+        : `Uses worker fallbacks (${inheritedWorkerNames.join(" → ")})`;
 
-  const providerOptions =
-    activeProviderId === null
-      ? catalog.providers
-      : catalog.providers.some((entry) => entry.id === activeProviderId)
-        ? catalog.providers
-        : [{ id: activeProviderId, name: activeProviderId }, ...catalog.providers];
-  const providerModels =
-    activeProviderId === null ? [] : (catalog.modelsByProvider[activeProviderId] ?? []);
-  const modelOptions =
-    fallbackComplete === null || isUnbacked
-      ? []
-      : providerModels.some((entry) => entry.id === fallbackComplete.model)
-        ? providerModels
-        : [
-            { id: fallbackComplete.model, label: fallbackComplete.model, isDefault: false },
-            ...providerModels,
-          ];
+  const addControl =
+    !inherited && fallbacks.length > 0 ? (
+      fallbacks.length < MAX_FALLBACKS ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={loading || busy}
+          aria-label={`Add fallback for ${name}`}
+          data-testid={`worker-preset-${name}-fallback-add`}
+          className="h-7 px-2 text-xs"
+          onClick={onAdd}
+        >
+          + Add fallback
+        </Button>
+      ) : (
+        <span
+          className="text-xs text-subtle-foreground/75"
+          data-testid={`worker-preset-${name}-fallback-max-reached`}
+        >
+          Maximum {MAX_FALLBACKS} fallbacks reached
+        </span>
+      )
+    ) : null;
+
+  const fallbackFooter = (
+    <>
+      <span
+        className="text-xs text-subtle-foreground/75"
+        data-testid={`worker-preset-${name}-fallback-reasoning-hint`}
+      >
+        Retries keep this lane&apos;s reasoning ({effectiveLaneReasoning})
+      </span>
+      {inherited ? (
+        <span
+          className="text-xs text-subtle-foreground/75"
+          data-testid={`worker-preset-${name}-fallback-inherited`}
+        >
+          Inherited from Global
+        </span>
+      ) : (
+        <>
+          {addControl}
+          {clearButton}
+        </>
+      )}
+    </>
+  );
 
   return (
     <div
       role="group"
       aria-label={`Fallback for ${name}`}
       data-testid={`worker-preset-${name}-fallback`}
-      className="ml-4 flex flex-wrap items-center gap-2 border-l border-border/50 pl-3"
+      className="ml-4 flex flex-col gap-1.5 border-l border-border/50 pl-3"
     >
-      <span className="w-12 shrink-0 text-xs text-subtle-foreground/75">Fallback</span>
-      {fallbackComplete === null ? (
-        <>
-          {fallbackRaw !== null ? (
-            <span className="text-xs text-subtle-foreground/75">
+      {fallbacks.length === 0 ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="w-12 shrink-0 text-xs text-subtle-foreground/75">Fallback</span>
+          {hasPartialFallback ? (
+            <span
+              className="text-xs text-subtle-foreground/75"
+              data-testid={`worker-preset-${name}-fallback-partial`}
+            >
               Saved without a provider and model; press Set fallback to choose them, or Clear to
               remove it.
             </span>
@@ -1880,7 +2473,7 @@ function PresetFallbackRow({
               className="text-xs text-subtle-foreground/75"
               data-testid={`worker-preset-${name}-fallback-inherited`}
             >
-              Uses worker fallback ({inheritedFallbackName ?? "None"})
+              {inheritedSummary}
             </span>
           )}
           <Button
@@ -1893,116 +2486,56 @@ function PresetFallbackRow({
           >
             Set fallback
           </Button>
-          {!inherited && fallbackRaw !== null ? clearButton : null}
-        </>
+          {!inherited && hasPartialFallback ? clearButton : null}
+        </div>
       ) : (
         <>
-          <select
-            aria-label={`Fallback provider for ${name}`}
-            value={activeProviderId ?? fallbackComplete.providerId}
-            disabled={busy || inherited}
-            className="h-8 shrink-0 rounded-md border border-border/60 bg-card px-2 text-xs"
-            onChange={(event) => {
-              const nextProviderId = event.target.value;
-              const models = catalog.modelsByProvider[nextProviderId] ?? [];
-              if (nextProviderId === fallbackComplete.providerId && isUnbacked) {
-                setUnbackedProvider(null);
-                return;
-              }
-              if (models.length === 0) {
-                setUnbackedProvider(nextProviderId);
-                return;
-              }
-              setUnbackedProvider(null);
-              const nextModel = (models.find((entry) => entry.isDefault) ?? models[0])!.id;
-              const permissionMode = reconcilePermissionMode(
-                fallbackComplete.permissionMode,
-                providerModes[nextProviderId],
-                nextProviderId !== fallbackComplete.providerId,
-              );
-              onChange(
-                withPermissionMode(
-                  { providerId: nextProviderId, model: nextModel },
-                  permissionMode,
-                ),
-              );
-            }}
-          >
-            {providerOptions.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.name}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={`Fallback model for ${name}`}
-            value={isUnbacked ? "" : fallbackComplete.model}
-            disabled={busy || inherited || isUnbacked}
-            className="h-8 max-w-full rounded-md border border-border/60 bg-card px-2 text-xs"
-            onChange={(event) => {
-              if (!event.target.value) return;
-              onChange(
-                withPermissionMode(
-                  { providerId: fallbackComplete.providerId, model: event.target.value },
-                  fallbackComplete.permissionMode,
-                ),
-              );
-            }}
-          >
-            {isUnbacked ? (
-              <option value="">No models available</option>
-            ) : (
-              modelOptions.map((model) => (
-                <option key={model.id} value={model.id}>
-                  {model.label}
-                </option>
-              ))
-            )}
-          </select>
-          <WorkerPermissionControl
-            providerId={activeProviderId ?? fallbackComplete.providerId}
-            value={fallbackComplete.permissionMode}
-            inheritedValue={inheritedPermissionMode}
-            supportedModes={providerModes[activeProviderId ?? fallbackComplete.providerId]}
-            disabled={busy || inherited || isUnbacked}
-            ariaLabel={`Fallback permission mode for ${name}`}
-            onChange={(permissionMode) =>
-              onChange(withPermissionMode(executionFields(fallbackComplete), permissionMode))
-            }
-          />
-          {!isUnbacked &&
-          unavailableProviderBadge(fallbackComplete.providerId, catalog) !== null ? (
-            <span
-              className="text-xs text-amber-500"
-              data-testid={`worker-preset-${name}-fallback-unavailable`}
-            >
-              {unavailableProviderBadge(fallbackComplete.providerId, catalog)}
-            </span>
+          {fallbacks.map((fallback, index) => (
+            <div key={index} className="flex flex-wrap items-center gap-2">
+              {index === 0 ? (
+                <span className="w-12 shrink-0 text-xs text-subtle-foreground/75">Fallback</span>
+              ) : (
+                <span className="w-12 shrink-0" aria-hidden="true" />
+              )}
+              <PresetFallbackItemRow
+                name={name}
+                index={index}
+                total={fallbacks.length}
+                fallback={fallback}
+                inherited={inherited}
+                inheritedPermissionMode={inheritedPermissionMode}
+                catalog={catalog}
+                providerModes={providerModes}
+                loading={loading}
+                busy={busy}
+                unbackedProvider={unbackedByIndex[index] ?? null}
+                onUnbackedChange={(next) => setRowUnbacked(index, next)}
+                onChange={(next) => onChange(index, next)}
+                onMove={handleMove}
+                onRemove={handleRemove}
+                trailing={fallbacks.length === 1 ? fallbackFooter : null}
+              />
+            </div>
+          ))}
+          {hasPartialFallback ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="w-12 shrink-0" aria-hidden="true" />
+              <span
+                className="text-xs text-amber-500"
+                data-testid={`worker-preset-${name}-fallback-partial`}
+              >
+                {inherited
+                  ? "One or more inherited fallbacks are incomplete and hidden."
+                  : "One or more saved fallbacks are incomplete and hidden; editing the chain replaces them, or press Clear to remove."}
+              </span>
+            </div>
           ) : null}
-          {modelLoadFailed ? (
-            <span
-              className="text-xs text-amber-500"
-              data-testid={`worker-preset-${name}-fallback-load-error`}
-            >
-              Could not load models for {activeProviderId}
-            </span>
+          {fallbacks.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="w-12 shrink-0" aria-hidden="true" />
+              {fallbackFooter}
+            </div>
           ) : null}
-          <span
-            className="text-xs text-subtle-foreground/75"
-            data-testid={`worker-preset-${name}-fallback-reasoning-hint`}
-          >
-            Retries keep this lane&apos;s reasoning ({effectiveLaneReasoning})
-          </span>
-          {inherited ? (
-            <span
-              className="text-xs text-subtle-foreground/75"
-              data-testid={`worker-preset-${name}-fallback-inherited`}
-            >
-              Inherited from Global
-            </span>
-          ) : (
-            clearButton
-          )}
         </>
       )}
     </div>
@@ -2100,65 +2633,113 @@ function selectionOf(stored: CompleteExecution): ExperimentalProviderModelPicker
   };
 }
 
-/** Replace only the top-level execution fields while keeping own fallback and presets intact. */
-function replaceExecution(own: WorkerConfig | null, next: WorkerExecution): WorkerConfig {
-  const nextFallback = isNonEmptyExecution(own?.fallback)
-    ? executionFields(own.fallback)
-    : undefined;
+/** Move one item in a list to a new index, returning a new array. */
+function moveItem<T>(items: readonly T[], fromIndex: number, toIndex: number): T[] {
+  if (
+    fromIndex < 0 ||
+    fromIndex >= items.length ||
+    toIndex < 0 ||
+    toIndex >= items.length ||
+    fromIndex === toIndex
+  ) {
+    return [...items];
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved!);
+  return next;
+}
+
+/** Rebuild a worker config canonically, applying any explicitly patched section. */
+function updateWorkerConfig(
+  own: WorkerConfig | null,
+  patch: {
+    execution?: WorkerExecution;
+    fallbacks?: readonly WorkerExecution[];
+    modelRotation?: ModelRotationMode | undefined;
+  } = {},
+): WorkerConfig {
+  const cleanedExecution = executionFields(patch.execution ?? own ?? {});
+  const nextFallbacks = canonicalFallbackFields(
+    patch.fallbacks !== undefined
+      ? normalizeFallbacks({ fallbacks: [...patch.fallbacks] }, false)
+      : normalizeFallbacks(own ?? undefined, false),
+  );
+  const rotationSource = "modelRotation" in patch ? patch.modelRotation : own?.modelRotation;
+  const nextRotation = isOneOf(MODEL_ROTATION_MODES, rotationSource)
+    ? { modelRotation: rotationSource }
+    : {};
   const nextPresets = cleanPresets(own?.presets);
   return {
-    ...executionFields(next),
-    ...(nextFallback === undefined ? {} : { fallback: nextFallback }),
+    ...cleanedExecution,
+    ...nextFallbacks,
+    ...nextRotation,
     ...(nextPresets === undefined ? {} : { presets: nextPresets }),
   };
 }
 
-/**
- * Replace one preset's execution fields while keeping its fallback, other
- * presets, worker fallback, and top-level execution.
- */
-function replacePresetExecution(
-  own: WorkerConfig | null,
-  name: WorkerPresetName,
-  next: WorkerExecution,
-): WorkerConfig {
-  const existingFallback = own?.presets?.[name]?.fallback;
-  const nextPreset: WorkerPresetExecution = {
-    ...executionFields(next),
-    ...(isNonEmptyExecution(existingFallback)
-      ? { fallback: executionFields(existingFallback) }
-      : {}),
-  };
-  return {
-    ...own,
-    presets: {
-      ...(own?.presets ?? {}),
-      [name]: nextPreset,
-    },
-  };
+/** Replace only the top-level execution fields while keeping fallbacks, rotation, and presets intact. */
+function replaceExecution(own: WorkerConfig | null, next: WorkerExecution): WorkerConfig {
+  return updateWorkerConfig(own, { execution: next });
 }
 
 /**
- * Replace or clear one preset's fallback while keeping its execution, other
- * presets, worker fallback, and top-level execution.
+ * Replace worker-level fallbacks canonically while keeping top-level execution,
+ * modelRotation, and presets intact.
  */
-function replacePresetFallback(
+function replaceWorkerFallbacks(
+  own: WorkerConfig | null,
+  fallbacks: readonly WorkerExecution[],
+): WorkerConfig {
+  return updateWorkerConfig(own, { fallbacks });
+}
+
+/**
+ * Replace or clear worker-level modelRotation while keeping top-level execution,
+ * fallbacks, and presets intact.
+ */
+function replaceWorkerRotation(
+  own: WorkerConfig | null,
+  rotation: ModelRotationMode | undefined,
+): WorkerConfig {
+  return updateWorkerConfig(own, { modelRotation: rotation });
+}
+
+/**
+ * Rebuild one preset entry canonically, pruning the entry (and the presets map
+ * unless explicitEmptyPresets is set) when no fields remain and pruneEmpty is true.
+ */
+function updatePresetConfig(
   own: WorkerConfig | null,
   name: WorkerPresetName,
-  fallback: WorkerExecution | undefined,
+  patch: {
+    execution?: WorkerExecution;
+    fallbacks?: readonly WorkerExecution[];
+    modelRotation?: ModelRotationMode | undefined;
+  },
   explicitEmptyPresets: boolean,
+  pruneEmpty = true,
 ): WorkerConfig {
-  const { fallback: _prevFallback, ...presetExecution } = own?.presets?.[name] ?? {};
-  const cleanedExecution = executionFields(presetExecution);
-  const cleanedFallback = fallback === undefined ? undefined : presetFallbackFields(fallback);
+  const existing = own?.presets?.[name];
+  const cleanedExecution = executionFields(patch.execution ?? existing ?? {});
+  const nextFallbacks = canonicalFallbackFields(
+    patch.fallbacks !== undefined
+      ? normalizeFallbacks({ fallbacks: [...patch.fallbacks] }, true)
+      : normalizeFallbacks(existing, true),
+  );
+  const rotationSource = "modelRotation" in patch ? patch.modelRotation : existing?.modelRotation;
+  const nextRotation = isOneOf(MODEL_ROTATION_MODES, rotationSource)
+    ? { modelRotation: rotationSource }
+    : {};
   const nextPreset: WorkerPresetExecution = {
     ...cleanedExecution,
-    ...(isNonEmptyExecution(cleanedFallback) ? { fallback: cleanedFallback } : {}),
+    ...nextFallbacks,
+    ...nextRotation,
   };
   const nextPresets: Partial<Record<WorkerPresetName, WorkerPresetExecution>> = {
     ...(own?.presets ?? {}),
   };
-  if (Object.keys(nextPreset).length === 0) {
+  if (pruneEmpty && Object.keys(nextPreset).length === 0) {
     delete nextPresets[name];
   } else {
     nextPresets[name] = nextPreset;
@@ -2172,27 +2753,58 @@ function replacePresetFallback(
 }
 
 /**
- * Drop empty nested containers (including empty preset fallbacks) and convert
- * an empty project override into null (inherit).
+ * Replace one preset's execution fields while keeping its fallbacks,
+ * modelRotation, other presets, worker fallbacks, worker rotation, and top-level execution.
+ */
+function replacePresetExecution(
+  own: WorkerConfig | null,
+  name: WorkerPresetName,
+  next: WorkerExecution,
+): WorkerConfig {
+  return updatePresetConfig(own, name, { execution: next }, false, false);
+}
+
+/**
+ * Replace or clear one preset's fallback chain canonically while keeping its
+ * execution, modelRotation, other presets, worker fallbacks/rotation, and
+ * top-level execution.
+ */
+function replacePresetFallbacks(
+  own: WorkerConfig | null,
+  name: WorkerPresetName,
+  fallbacks: readonly WorkerExecution[],
+  explicitEmptyPresets: boolean,
+): WorkerConfig {
+  return updatePresetConfig(own, name, { fallbacks }, explicitEmptyPresets);
+}
+
+/**
+ * Replace or clear one preset's modelRotation while keeping its execution,
+ * fallbacks, other presets, worker fallbacks/rotation, and top-level execution.
+ */
+function replacePresetRotation(
+  own: WorkerConfig | null,
+  name: WorkerPresetName,
+  rotation: ModelRotationMode | undefined,
+  explicitEmptyPresets: boolean,
+): WorkerConfig {
+  return updatePresetConfig(own, name, { modelRotation: rotation }, explicitEmptyPresets);
+}
+
+/**
+ * Drop empty nested containers (including empty preset fallbacks) while
+ * preserving explicit modelRotation (including "sequential"), and convert an
+ * empty project override into null (inherit).
  */
 function cleanProjectWorkerConfig(value: WorkerConfig | null): WorkerConfig | null {
   if (value === null) return null;
-  const cleanedExecution = executionFields(value);
-  const nextFallback = isNonEmptyExecution(value.fallback)
-    ? executionFields(value.fallback)
-    : undefined;
-  const nextPresets = cleanPresets(value.presets);
-  const cleaned: WorkerConfig = {
-    ...cleanedExecution,
-    ...(nextFallback === undefined ? {} : { fallback: nextFallback }),
-    ...(nextPresets === undefined ? {} : { presets: nextPresets }),
-  };
+  const cleaned = updateWorkerConfig(value);
   return Object.keys(cleaned).length === 0 ? null : cleaned;
 }
 
-/** The config without a retry target, keeping the worker execution and presets. */
+/** The config without retry targets, keeping worker execution, rotation, and presets. */
 function dropFallback(config: WorkerConfig | null): WorkerConfig {
-  const { fallback: _fallback, ...rest } = config ?? {};
+  const { fallback: _fallback, fallbacks: _fallbacks, ...rest } = config ?? {};
   return rest;
 }
 
