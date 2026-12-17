@@ -62,6 +62,7 @@ import {
   isEnforcementLevel,
   isNonEmptyExecution,
   isOneOf,
+  isPrimaryRoundRobin,
   modelRotationFor,
   normalizeFallbacks,
   pinnedFieldList,
@@ -3221,18 +3222,20 @@ export default async function plugin(bb: BbPluginApi) {
 
   /**
    * Concurrency-safe in-memory round-robin cursors keyed by
-   * `${projectId ?? "global"}:${preset ?? "default"}` (plus `:fallbacks` for
-   * `round-robin-fallbacks`). Synchronous read-and-increment ensures parallel
-   * fan-out delegations receive distinct consecutive indices.
+   * `project:${projectId ?? "global"}:${preset ?? "default"}` (plus `:fallbacks`
+   * for `round-robin-fallbacks`), or `global-shared:${preset ?? "default"}` for
+   * cross-project `round-robin-global`. Synchronous read-and-increment ensures
+   * parallel fan-out delegations receive distinct consecutive indices.
    */
   const rotationCursors = new Map<string, number>();
 
   function rotationCursorKey(
     projectId: string | null | undefined,
     preset: WorkerPresetName | undefined,
-    fallbacksOnly = false,
+    options: { fallbacksOnly?: boolean; globalShared?: boolean } = {},
   ): string {
-    return `${projectId ?? "global"}:${preset ?? "default"}${fallbacksOnly ? ":fallbacks" : ""}`;
+    const scope = options.globalShared ? "global-shared" : `project:${projectId ?? "global"}`;
+    return `${scope}:${preset ?? "default"}${options.fallbacksOnly ? ":fallbacks" : ""}`;
   }
 
   function nextCursorIndex(key: string, poolSize: number): number {
@@ -3942,8 +3945,10 @@ export default async function plugin(bb: BbPluginApi) {
     });
 
     assertDelegationActive(signal, "before spawning worker");
-    const primaryCursorKey = rotationCursorKey(projectId, preset, false);
-    const fallbackCursorKey = rotationCursorKey(projectId, preset, true);
+    const primaryCursorKey = rotationCursorKey(projectId, preset, {
+      globalShared: rotation === "round-robin-global",
+    });
+    const fallbackCursorKey = rotationCursorKey(projectId, preset, { fallbacksOnly: true });
     const plan = resolveCandidatePlan({
       primary: workerExec,
       fallbacks: mergedFallbackCandidates,
@@ -3957,7 +3962,7 @@ export default async function plugin(bb: BbPluginApi) {
     // permissions fail fast before touching fallback candidates.
     const primaryStartsFirst =
       plan.candidates.length === 1 ||
-      rotation !== "round-robin" ||
+      !isPrimaryRoundRobin(rotation) ||
       !allowPrimaryRotation;
     if (
       primaryStartsFirst &&

@@ -10,6 +10,28 @@ v0.1.4 (MIT License). Upstream release history is preserved below.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-17
+
+### Added
+
+- Global cross-project round-robin model rotation mode
+  (`modelRotation: "round-robin-global"`, UI label `"Round-robin all (global)"`)
+  at both worker and per-preset (`build`, `review`, `research`) scope:
+  - Shares one in-memory rotation counter per preset across all projects
+    (`global-shared:${preset ?? "default"}`) so delegations across different
+    projects rotate sequentially through the deduplicated
+    `[primary, ...fallbacks]` ring, while keeping counters independent per
+    preset and isolated from per-project `"round-robin"` cursors
+    (`project:${projectId ?? "global"}:${preset ?? "default"}`).
+  - Preserves call-level `provider`/`providerId`/`model` override handling
+    (disabling primary rotation under `flexible` policy for that delegation) as
+    well as synchronous and asynchronous (`waitForResult: false`) ring fallback
+    retries.
+  - Adds `bb orchestrator-mode worker --rotation round-robin-global` CLI
+    support (worker level and `--preset <name>`), Settings UI selector and
+    Global inheritance display (`Inherit (Round-robin all (global))`), and
+    updated documentation and unit/integration/UI tests.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

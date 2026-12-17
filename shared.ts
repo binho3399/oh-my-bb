@@ -290,6 +290,7 @@ export const MAX_FALLBACKS = 5;
 export const MODEL_ROTATION_MODES = [
   "sequential",
   "round-robin",
+  "round-robin-global",
   "round-robin-fallbacks",
 ] as const;
 export type ModelRotationMode = (typeof MODEL_ROTATION_MODES)[number];
@@ -298,6 +299,7 @@ export type ModelRotationMode = (typeof MODEL_ROTATION_MODES)[number];
 export const MODEL_ROTATION_LABELS: Record<ModelRotationMode, string> = {
   sequential: "Sequential",
   "round-robin": "Round-robin all",
+  "round-robin-global": "Round-robin all (global)",
   "round-robin-fallbacks": "Round-robin fallbacks",
 };
 
@@ -305,10 +307,17 @@ export const MODEL_ROTATION_LABELS: Record<ModelRotationMode, string> = {
 export const MODEL_ROTATION_DESCRIPTIONS: Record<ModelRotationMode, string> = {
   sequential: "Always starts on the primary model and tries fallbacks in order on failure.",
   "round-robin":
-    "Rotates each delegation across the primary and fallback models, falling back along the ring on failure.",
+    "Rotates each delegation per project across the primary and fallback models, falling back along the ring on failure.",
+  "round-robin-global":
+    "Rotates each delegation across the primary and fallback models using one shared counter across all projects, falling back along the ring on failure.",
   "round-robin-fallbacks":
     "Always starts on the primary model; on failure, rotates which fallback runs first and continues along the remaining fallbacks.",
 };
+
+/** True when `mode` rotates consecutive delegations across primary and fallback models. */
+export function isPrimaryRoundRobin(mode: ModelRotationMode): boolean {
+  return mode === "round-robin" || mode === "round-robin-global";
+}
 
 /**
  * What the plugin stores for one saved worker kind: its execution overrides,
@@ -553,20 +562,21 @@ export interface CandidatePlan {
  * Order the candidate executions for a delegation according to the active
  * {@link ModelRotationMode}.
  *
- * - `round-robin` (when `allowPrimaryRotation` is true): builds a deduplicated
- *   pool `[primary, ...fallbacks]` and rotates it from `nextIndex(pool.length)`.
+ * - `round-robin` / `round-robin-global` (when `allowPrimaryRotation` is true):
+ *   builds a deduplicated pool `[primary, ...fallbacks]` and rotates it from
+ *   `nextIndex(pool.length)`.
  * - `round-robin-fallbacks`: keeps `primary` first without calling `nextIndex`,
  *   setting `lazyFallbackRotation: true` when more than one fallback exists so
  *   the server only advances the cursor if the primary actually fails.
- * - `sequential` (or `round-robin` when `allowPrimaryRotation` is false): runs
- *   `[primary, ...fallbacks]` in declared order.
+ * - `sequential` (or primary round-robin when `allowPrimaryRotation` is false):
+ *   runs `[primary, ...fallbacks]` in declared order.
  */
 export function resolveCandidatePlan(input: CandidatePlanInput): CandidatePlan {
   const { primary, fallbacks, rotation, allowPrimaryRotation, nextIndex } = input;
   if (fallbacks.length === 0) {
     return { candidates: [primary], lazyFallbackRotation: false };
   }
-  if (rotation === "round-robin" && allowPrimaryRotation) {
+  if (isPrimaryRoundRobin(rotation) && allowPrimaryRotation) {
     const pool = buildRoundRobinPool(primary, fallbacks);
     if (pool.length <= 1) {
       return { candidates: [primary], lazyFallbackRotation: false };
@@ -3081,7 +3091,7 @@ function workerBudget(config: WorkerConfig | undefined): string {
   // delegation call already retried it.
   let workerRetry = "";
   if (fallbacks.length > 0) {
-    if (rotation === "round-robin") {
+    if (isPrimaryRoundRobin(rotation)) {
       workerRetry = ` Delegations rotate round-robin across ${1 + fallbacks.length} models, falling back along the ring on failure.`;
     } else if (rotation === "round-robin-fallbacks") {
       const noun = fallbacks.length === 1 ? "fallback" : "fallbacks";

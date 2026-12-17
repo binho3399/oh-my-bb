@@ -300,7 +300,7 @@ Caller and worker security checks guard delegation, mode toggles and state write
   with `--clear-rotation`). With `--preset <name>`, execution, fallback
   (`--fallback-provider`, `--fallback-model`, `--fallback-permission`,
   `--add-fallback`, `--remove-fallback <1-based-index>`, `--clear-fallback`),
-  and rotation (`--rotation <sequential|round-robin|round-robin-fallbacks>`,
+  and rotation (`--rotation <sequential|round-robin|round-robin-global|round-robin-fallbacks>`,
   `--clear-rotation`) flags apply to that named preset (creating it if missing,
   and removing the preset if clearing leaves it empty). `--fallback-*` without
   `--add-fallback` patches entry 1 (`list[0]`, preserving any subsequent chain
@@ -472,9 +472,12 @@ fallback candidates for each delegation:
 - `round-robin`: builds a deduplicated ring `[primary, ...fallbacks]`
   (`buildRoundRobinPool`, deduplicated by `executionIdentityKey` across all
   five `WorkerExecution` fields so the primary stays at index 0 and is never
-  double-weighted), distributes consecutive delegations across the ring by
-  rotating the start index (`rotateList`), and falls through the rest of the
-  ring on failure.
+  double-weighted), distributes consecutive delegations per project across the
+  ring by rotating the start index (`rotateList`), and falls through the rest of
+  the ring on failure.
+- `round-robin-global`: identical ring ordering and fallback behavior to
+  `round-robin`, using a single shared counter across all projects per preset
+  (`global-shared:${preset ?? "default"}`).
 - `round-robin-fallbacks`: always starts on the primary execution without
   advancing any cursor; only if the primary actually fails (and more than one
   fallback is configured, `lazyFallbackRotation: true`) does the server lazily
@@ -482,12 +485,14 @@ fallback candidates for each delegation:
 
 Under the `flexible` worker model policy, explicit `provider`/`providerId` or
 `model` overrides on a delegation call disable primary rotation for that call
-(`allowPrimaryRotation = false`), so `round-robin` runs `[primary, ...fallbacks]`
-starting on the overridden primary while still validating the override
-pre-spawn. Rotation cursors live in an in-memory map (`rotationCursors`) keyed
-by `${projectId ?? "global"}:${preset ?? "default"}`, with a separate
-`:fallbacks` namespace (`${projectId ?? "global"}:${preset ?? "default"}:fallbacks`)
-for `round-robin-fallbacks`. `nextCursorIndex` reads and increments the cursor
+(`allowPrimaryRotation = false`), so `round-robin` and `round-robin-global` run
+`[primary, ...fallbacks]` starting on the overridden primary while still
+validating the override pre-spawn. Rotation cursors live in an in-memory map
+(`rotationCursors`) keyed by `project:${projectId ?? "global"}:${preset ?? "default"}`
+for per-project `round-robin`, `global-shared:${preset ?? "default"}` for
+`round-robin-global`, and a separate `:fallbacks` namespace
+(`project:${projectId ?? "global"}:${preset ?? "default"}:fallbacks`) for
+`round-robin-fallbacks`. `nextCursorIndex` reads and increments the cursor
 synchronously before any `await` (wrapping at `Number.MAX_SAFE_INTEGER - 1`),
 so parallel fan-out delegations receive distinct consecutive indices without
 races. Cursors are cleared on plugin dispose (`bb.onDispose`).
@@ -554,12 +559,13 @@ in `handleAsyncFallback`'s `finally`, and `bb.onDispose` clears
 
 The Settings UI exposes an ordered fallback list (add, remove, and reorder up
 to `MAX_FALLBACKS` entries) and a model rotation selector (`Sequential`,
-`Round-robin all`, `Round-robin fallbacks`) at both the worker level and per
-preset (`build`, `review`, `research`), saving chains in canonical sparse
-format. The `bb orchestrator-mode worker` CLI mirrors the same controls via
-`--add-fallback`, `--remove-fallback <1-based-index>`, `--clear-fallback`,
-`--rotation <sequential|round-robin|round-robin-fallbacks>`, and
-`--clear-rotation`, all compatible with `--preset <name>`.
+`Round-robin all`, `Round-robin all (global)`, `Round-robin fallbacks`) at both
+the worker level and per preset (`build`, `review`, `research`), saving chains
+in canonical sparse format. The `bb orchestrator-mode worker` CLI mirrors the
+same controls via `--add-fallback`, `--remove-fallback <1-based-index>`,
+`--clear-fallback`,
+`--rotation <sequential|round-robin|round-robin-global|round-robin-fallbacks>`,
+and `--clear-rotation`, all compatible with `--preset <name>`.
 
 ## The review gate
 

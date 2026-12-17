@@ -2489,9 +2489,35 @@ describe("the settings section", () => {
     await flush();
     const query = within(slot.container);
 
-    // Global defaults to sequential.
+    // Global defaults to sequential and renders all four rotation options including Round-robin all (global).
     const rotationSelect = query.getByTestId("worker-model-rotation") as HTMLSelectElement;
     expect(rotationSelect.value).toBe("sequential");
+    expect(Array.from(rotationSelect.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["sequential", "Sequential"],
+      ["round-robin", "Round-robin all"],
+      ["round-robin-global", "Round-robin all (global)"],
+      ["round-robin-fallbacks", "Round-robin fallbacks"],
+    ]);
+
+    // Switch Global to round-robin-global -> saves modelRotation while keeping execution and fallbacks.
+    await act(async () => {
+      fireEvent.change(rotationSelect, { target: { value: "round-robin-global" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.modelRotation).toBe("round-robin-global");
+
+    // Switch to project scope -> shows inherited label for Round-robin all (global), then return to Global.
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "proj_alpha" } });
+    });
+    await flush();
+    expect(
+      (query.getByTestId("worker-model-rotation") as HTMLSelectElement).options[0]?.textContent,
+    ).toBe("Inherit (Round-robin all (global))");
+    await act(async () => {
+      fireEvent.change(query.getByLabelText("Scope"), { target: { value: "" } });
+    });
+    await flush();
 
     // Switch Global to round-robin -> saves modelRotation while keeping execution and fallbacks.
     await act(async () => {
@@ -2631,14 +2657,33 @@ describe("the settings section", () => {
     await flush();
     const query = within(slot.container);
 
-    // Rotation-only preset shows accurate hint.
+    // Rotation-only preset shows accurate hint and exposes Round-robin all (global).
     const researchSection = query.getByTestId("worker-preset-research");
     expect(researchSection.textContent).toContain(
       "Runs on the worker execution; only its rotation is set.",
     );
-    expect(
-      (query.getByTestId("worker-preset-research-rotation") as HTMLSelectElement).value,
-    ).toBe("round-robin");
+    const researchRotationSelect = query.getByTestId(
+      "worker-preset-research-rotation",
+    ) as HTMLSelectElement;
+    expect(researchRotationSelect.value).toBe("round-robin");
+    expect(Array.from(researchRotationSelect.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["", "Inherit (Sequential)"],
+      ["sequential", "Sequential"],
+      ["round-robin", "Round-robin all"],
+      ["round-robin-global", "Round-robin all (global)"],
+      ["round-robin-fallbacks", "Round-robin fallbacks"],
+    ]);
+
+    await act(async () => {
+      fireEvent.change(researchRotationSelect, { target: { value: "round-robin-global" } });
+    });
+    await flush();
+    expect(lastWrite(rpc)?.presets?.research?.modelRotation).toBe("round-robin-global");
+
+    await act(async () => {
+      fireEvent.change(researchRotationSelect, { target: { value: "round-robin" } });
+    });
+    await flush();
 
     // Inherited multi-fallback summary on build preset lists the ordered chain.
     const buildFallbackGroup = query.getByRole("group", { name: "Fallback for build" });

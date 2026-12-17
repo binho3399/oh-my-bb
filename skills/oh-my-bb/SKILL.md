@@ -37,7 +37,7 @@ bb orchestrator-mode on [--thread <id>] [--enforcement instruct|guard|block] [--
 bb orchestrator-mode off [--thread <id>] [--json]
 bb orchestrator-mode violations [--thread <id>] [--clear] [--json]
 bb orchestrator-mode default [on|off] [--json]
-bb orchestrator-mode worker [--provider <id>] [--model <id>] [--reasoning <level>] [--tier default|fast] [--permission <mode>] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-permission <mode>] [--add-fallback] [--remove-fallback <index>] [--clear-fallback] [--rotation sequential|round-robin|round-robin-fallbacks] [--clear-rotation] [--preset <name>] [--clear-preset <name>] [--clear] [--clear-all] [--json]
+bb orchestrator-mode worker [--provider <id>] [--model <id>] [--reasoning <level>] [--tier default|fast] [--permission <mode>] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-permission <mode>] [--add-fallback] [--remove-fallback <index>] [--clear-fallback] [--rotation sequential|round-robin|round-robin-global|round-robin-fallbacks] [--clear-rotation] [--preset <name>] [--clear-preset <name>] [--clear] [--clear-all] [--json]
 bb orchestrator-mode contract [--thread <id>] [--rules <text>] [--clear-rules] [--json]
 bb orchestrator-mode scope [--json]
 bb orchestrator-mode scope --global|--project <id>
@@ -77,7 +77,7 @@ execution keeps its fallback chain and rotation).
 `worker --preset <name>` applies execution, fallback (`--fallback-provider`,
 `--fallback-model`, `--fallback-permission`, `--add-fallback`,
 `--remove-fallback <index>`, `--clear-fallback`), and rotation
-(`--rotation <sequential|round-robin|round-robin-fallbacks>`,
+(`--rotation <sequential|round-robin|round-robin-global|round-robin-fallbacks>`,
 `--clear-rotation`) flags to that preset instead of the worker configuration,
 creating the preset if it does not exist yet and removing it cleanly if
 clearing leaves it empty. Without `--add-fallback`, `--fallback-*` sets or
@@ -312,13 +312,16 @@ automatically retries a failed worker along the chain before reporting failure,
 so do not re-run a failed unit by hand. A delegation naming a `preset` uses
 that preset's own fallback chain when configured and otherwise the worker-level
 chain; each retry keeps the lane's reasoning level and permission mode unless
-the fallback overrides them. Model rotation (`sequential`, `round-robin`, or
-`round-robin-fallbacks`) resolves the same way (preset `modelRotation`, else
-worker `modelRotation`, defaulting to `sequential`): `sequential` starts on the
-primary and walks fallbacks in order; `round-robin` rotates delegations across
-the deduplicated `[primary, ...fallbacks]` ring and falls back along the rest
-of the ring; `round-robin-fallbacks` starts on the primary and lazily rotates
-which fallback runs first only when the primary fails (with 2+ fallbacks).
+the fallback overrides them. Model rotation (`sequential`, `round-robin`,
+`round-robin-global`, or `round-robin-fallbacks`) resolves the same way (preset
+`modelRotation`, else worker `modelRotation`, defaulting to `sequential`):
+`sequential` starts on the primary and walks fallbacks in order; `round-robin`
+rotates delegations per project across the deduplicated
+`[primary, ...fallbacks]` ring and falls back along the rest of the ring;
+`round-robin-global` does the same using one shared counter across all projects
+(still separate per preset); `round-robin-fallbacks` starts on the primary and
+lazily rotates which fallback runs first only when the primary fails (with 2+
+fallbacks).
 Under `flexible` policy, call-level `provider`/`providerId` or `model`
 overrides disable primary rotation for that call. In project scope, a project
 `fallbacks` chain or complete `fallback` pair replaces the global worker chain,

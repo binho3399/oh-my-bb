@@ -30,6 +30,7 @@ import {
   fallbacksFor,
   isEnforcementLevel,
   isNonEmptyExecution,
+  isPrimaryRoundRobin,
   isReadOnlyCommand,
   modelRotationFor,
   normalizeFallbacks,
@@ -329,6 +330,18 @@ describe("worker fallback resolution", () => {
     } as WorkerConfig;
     expect(modelRotationFor(invalid, "build")).toBe("sequential");
     expect(modelRotationFor(invalid, undefined)).toBe("sequential");
+
+    // round-robin-global resolves at both worker and preset levels
+    const globalRrConfig: WorkerConfig = {
+      modelRotation: "round-robin-global",
+      presets: {
+        build: { modelRotation: "round-robin-global" },
+        research: { model: "claude-haiku-4-5" },
+      },
+    };
+    expect(modelRotationFor(globalRrConfig, undefined)).toBe("round-robin-global");
+    expect(modelRotationFor(globalRrConfig, "build")).toBe("round-robin-global");
+    expect(modelRotationFor(globalRrConfig, "research")).toBe("round-robin-global");
   });
 
   it("keeps isNonEmptyExecution false when only fallbacks or modelRotation are set", () => {
@@ -444,6 +457,22 @@ describe("candidate ordering and round-robin helpers", () => {
     expect(pool).toEqual([primary, fbA, fbB, fbAWithReasoning]);
   });
 
+  it("identifies primary round-robin modes and exposes labels/descriptions for all modes", () => {
+    expect(MODEL_ROTATION_MODES).toEqual([
+      "sequential",
+      "round-robin",
+      "round-robin-global",
+      "round-robin-fallbacks",
+    ]);
+    expect(MODEL_ROTATION_LABELS["round-robin-global"]).toBe("Round-robin all (global)");
+    expect(MODEL_ROTATION_DESCRIPTIONS["round-robin"]).toContain("per project");
+    expect(MODEL_ROTATION_DESCRIPTIONS["round-robin-global"]).toContain("all projects");
+    expect(isPrimaryRoundRobin("sequential")).toBe(false);
+    expect(isPrimaryRoundRobin("round-robin")).toBe(true);
+    expect(isPrimaryRoundRobin("round-robin-global")).toBe(true);
+    expect(isPrimaryRoundRobin("round-robin-fallbacks")).toBe(false);
+  });
+
   it("resolves candidate plans across all rotation modes and allowPrimaryRotation flags", () => {
     // No fallbacks -> never calls nextIndex
     for (const rotation of MODEL_ROTATION_MODES) {
@@ -516,6 +545,54 @@ describe("candidate ordering and round-robin helpers", () => {
           primary,
           fallbacks: [fbA, fbB],
           rotation: "round-robin",
+          allowPrimaryRotation: false,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary, fbA, fbB], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // round-robin-global with allowPrimaryRotation = true -> dedupes pool and rotates by nextIndex
+    {
+      const nextIndex = vi.fn((poolSize: number) => {
+        expect(poolSize).toBe(3);
+        return 2;
+      });
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [{ ...primary }, fbA, fbB, { ...fbA }],
+          rotation: "round-robin-global",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [fbB, primary, fbA], lazyFallbackRotation: false });
+      expect(nextIndex).toHaveBeenCalledTimes(1);
+    }
+
+    // round-robin-global collapses to single candidate when all fallbacks duplicate primary
+    {
+      const nextIndex = vi.fn(() => 0);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [{ ...primary }],
+          rotation: "round-robin-global",
+          allowPrimaryRotation: true,
+          nextIndex,
+        }),
+      ).toEqual({ candidates: [primary], lazyFallbackRotation: false });
+      expect(nextIndex).not.toHaveBeenCalled();
+    }
+
+    // round-robin-global with allowPrimaryRotation = false -> falls back to sequential without calling nextIndex
+    {
+      const nextIndex = vi.fn(() => 1);
+      expect(
+        resolveCandidatePlan({
+          primary,
+          fallbacks: [fbA, fbB],
+          rotation: "round-robin-global",
           allowPrimaryRotation: false,
           nextIndex,
         }),
@@ -1547,6 +1624,23 @@ describe("the contract", () => {
       "Delegations rotate round-robin across 3 models, falling back along the ring on failure.",
     );
 
+    const rrGlobal = buildInstructions({
+      enforcement: "guard",
+      allowReadCommands: true,
+      workerConfig: {
+        model: "claude-opus-5-5",
+        fallbacks: [
+          { providerId: "openai", model: "gpt-5" },
+          { providerId: "google", model: "gemini-2.5-pro" },
+        ],
+        modelRotation: "round-robin-global",
+      },
+    });
+    expect(rrGlobal).toContain(
+      "Delegations rotate round-robin across 3 models, falling back along the ring on failure.",
+    );
+    expect(rrGlobal.length).toBeLessThan(INSTRUCTION_LIMIT);
+
     const rrFallbacks = buildInstructions({
       enforcement: "guard",
       allowReadCommands: true,
@@ -2002,7 +2096,12 @@ describe("worker setting constants and descriptions", () => {
   it("exports the worker setting lists and descriptions", () => {
     expect(WORKER_RETENTION).toEqual(["keep", "archive-checks", "archive-all"]);
     expect(WORKER_WORKSPACES).toEqual(["shared", "worktree", "mixed"]);
-    expect(MODEL_ROTATION_MODES).toEqual(["sequential", "round-robin", "round-robin-fallbacks"]);
+    expect(MODEL_ROTATION_MODES).toEqual([
+      "sequential",
+      "round-robin",
+      "round-robin-global",
+      "round-robin-fallbacks",
+    ]);
     expect(Object.keys(WORKER_RETENTION_DESCRIPTIONS)).toEqual([...WORKER_RETENTION]);
     expect(Object.keys(WORKER_WORKSPACE_DESCRIPTIONS)).toEqual([...WORKER_WORKSPACES]);
     expect(Object.keys(WORKER_MODEL_POLICY_DESCRIPTIONS).sort()).toEqual(["flexible", "pinned"]);
@@ -2011,6 +2110,7 @@ describe("worker setting constants and descriptions", () => {
     expect(MODEL_ROTATION_LABELS).toEqual({
       sequential: "Sequential",
       "round-robin": "Round-robin all",
+      "round-robin-global": "Round-robin all (global)",
       "round-robin-fallbacks": "Round-robin fallbacks",
     });
   });

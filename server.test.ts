@@ -11226,4 +11226,235 @@ describe("multi-fallback chains, model rotation, async fallback, and CLI", () =>
     );
     expect(failedRecord?.failure).not.toContain('preset "build" fallback');
   });
+
+  it("shares one counter across projects per preset under round-robin-global while keeping presets and per-project round-robin isolated", async () => {
+    const { harness } = await load(
+      { workerModelPolicy: "flexible", maxParallelWorkers: 0, maxDelegationsPerTurn: 0 },
+      undefined,
+      MULTI_CATALOG,
+    );
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+      modelRotation: "round-robin",
+      presets: {
+        build: {
+          providerId: "claude-code",
+          model: "claude-opus-5-5",
+          fallbacks: [{ providerId: "codex", model: "gpt-5.4" }],
+          modelRotation: "round-robin-global",
+        },
+        review: {
+          providerId: "claude-code",
+          model: "claude-sonnet-5-5",
+          fallbacks: [{ providerId: "codex", model: "gpt-5.4-mini" }],
+          modelRotation: "round-robin-global",
+        },
+      },
+    });
+    await enable(harness);
+
+    let seq = 0;
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      spawned.push(args as unknown as Record<string, unknown>);
+      return makeThreadResponse({ id: `w_rrg_${++seq}`, parentThreadId: THREAD });
+    });
+
+    // Cross-project rotation on `build` preset: proj_a -> A, proj_b -> B, proj_a -> A.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Build A1", preset: "build", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Build B1", preset: "build", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_b" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Build A2", preset: "build", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-opus-5-5",
+      "gpt-5.4",
+      "claude-opus-5-5",
+    ]);
+
+    // A different preset (`review`) maintains its own independent global counter starting at index 0.
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Review B1", preset: "review", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_b" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Review A1", preset: "review", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-sonnet-5-5", "gpt-5.4-mini"]);
+
+    // Explicit model/provider override disables primary rotation and does not advance the global counter.
+    // (`build` counter is currently at 3 -> next index would be 1 = gpt-5.4.)
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      {
+        task: "Pinned build override",
+        preset: "build",
+        provider: "claude-code",
+        model: "claude-haiku-4-5-20251001",
+        waitForResult: false,
+      },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Build B2 resumes counter", preset: "build", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_b" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-haiku-4-5-20251001", "gpt-5.4"]);
+
+    // Existing per-project `round-robin` (worker-level default) remains isolated per project:
+    // proj_a -> A, proj_b -> A (neither collides with global counters).
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Per-project A1", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Per-project B1", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_b" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-opus-5-5", "claude-opus-5-5"]);
+  });
+
+  it("walks the remaining ring order (including primary) on sync and async failure under round-robin-global", async () => {
+    const { harness } = await load(
+      { maxParallelWorkers: 0, maxDelegationsPerTurn: 0 },
+      undefined,
+      MULTI_CATALOG,
+    );
+    await harness.behavior.callRpc("set_worker_execution", {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      fallbacks: [
+        { providerId: "codex", model: "gpt-5.4" },
+        { providerId: "claude-code", model: "claude-haiku-4-5-20251001" },
+      ],
+      modelRotation: "round-robin-global",
+    });
+    await enable(harness);
+
+    let seq = 0;
+    const spawnedIds: Array<{ id: string; model: unknown }> = [];
+    harness.inspection.sdk.stub("threads.spawn", async (args) => {
+      const id = `w_rrg_fb_${++seq}`;
+      spawned.push(args as unknown as Record<string, unknown>);
+      spawnedIds.push({ id, model: (args as unknown as Record<string, unknown>).model });
+      return makeThreadResponse({ id, parentThreadId: THREAD });
+    });
+    harness.inspection.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+      // Call 1 (w_rrg_fb_1, primary) succeeds.
+      // Call 2 (sync from proj_b, starts on gpt-5.4): gpt-5.4 fails, haiku fails, primary succeeds.
+      const shouldFail = threadId === "w_rrg_fb_2" || threadId === "w_rrg_fb_3";
+      return makeThreadResponse({
+        id: threadId,
+        status: shouldFail ? "error" : "idle",
+      });
+    });
+    harness.inspection.sdk.stub("threads.wait", async ({ threadId }: { threadId: string }) => {
+      if (threadId === "w_rrg_fb_2" || threadId === "w_rrg_fb_3") {
+        throw new Error("worker failed");
+      }
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+
+    // Call 1 (proj_a): index 0 -> starts on primary (claude-opus-5-5) and succeeds.
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Sync prime", title: "Prime" },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+
+    // Call 2 (proj_b): shared global counter is now 1 -> starts on gpt-5.4, fails -> haiku, fails -> primary (claude-opus-5-5).
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Sync ring wrap", title: "Ring wrap" },
+      { threadId: THREAD, projectId: "proj_b" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual([
+      "gpt-5.4",
+      "claude-haiku-4-5-20251001",
+      "claude-opus-5-5",
+    ]);
+
+    // Call 3 (proj_a, async): shared global counter is now 2 -> starts on haiku;
+    // when it fails via thread.failed, async fallback retries onto primary (claude-opus-5-5).
+    spawned = [];
+    await harness.behavior.callAgentTool(
+      DELEGATE_TOOL,
+      { task: "Async ring wrap", title: "Async wrap", waitForResult: false },
+      { threadId: THREAD, projectId: "proj_a" },
+    );
+    expect(spawned.map((s) => s.model)).toEqual(["claude-haiku-4-5-20251001"]);
+    const asyncFirstId = spawnedIds.at(-1)!.id;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: asyncFirstId, status: "error" }),
+      error: "haiku crashed",
+    });
+    await SETTLE_WAIT();
+    expect(spawned.map((s) => s.model)).toEqual([
+      "claude-haiku-4-5-20251001",
+      "claude-opus-5-5",
+    ]);
+  });
+
+  it("supports CLI --rotation round-robin-global at worker and preset levels and formats status output", async () => {
+    const { harness } = await load({}, undefined, MULTI_CATALOG);
+    await enable(harness);
+
+    const workerSet = await harness.behavior.runCli([
+      "worker",
+      "--provider",
+      "claude-code",
+      "--model",
+      "claude-opus-5-5",
+      "--fallback-provider",
+      "codex",
+      "--fallback-model",
+      "gpt-5.4",
+      "--rotation",
+      "round-robin-global",
+    ]);
+    expect(workerSet.exitCode).toBe(0);
+    expect(workerSet.stdout).toContain("Model rotation: round-robin-global");
+
+    const presetSet = await harness.behavior.runCli([
+      "worker",
+      "--preset",
+      "build",
+      "--rotation",
+      "round-robin-global",
+      "--json",
+    ]);
+    expect(presetSet.exitCode).toBe(0);
+    const parsed = JSON.parse(presetSet.stdout) as {
+      modelRotation?: string;
+      presets?: { build?: { modelRotation?: string } };
+    };
+    expect(parsed.modelRotation).toBe("round-robin-global");
+    expect(parsed.presets?.build?.modelRotation).toBe("round-robin-global");
+
+    const statusRes = await harness.behavior.runCli(["status", "--thread", THREAD]);
+    expect(statusRes.exitCode).toBe(0);
+    expect(statusRes.stdout).toContain("Model rotation: round-robin-global");
+    expect(statusRes.stdout).toContain("rotation round-robin-global");
+  });
 });

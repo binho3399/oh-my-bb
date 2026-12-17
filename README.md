@@ -283,17 +283,20 @@ pair rather than a switch:
   ordered fallback chain (up to 5 entries), overriding the worker-level chain
   for delegations that name that kind.
 - **Model rotation** `Sequential` (default), `Round-robin all` (`round-robin`),
-  or `Round-robin fallbacks` (`round-robin-fallbacks`), configurable at both
-  worker level and per preset. `Sequential` always starts on the primary model
-  and walks fallbacks in order on failure; `Round-robin all` rotates consecutive
-  delegations across the deduplicated `[primary, ...fallbacks]` ring and falls
-  back along the rest of the ring on failure; `Round-robin fallbacks` always
-  starts on the primary model and lazily rotates which fallback runs first only
-  when the primary fails (with 2+ fallbacks configured). Under a `Flexible`
-  scope, a call-level `provider`/`providerId` or `model` override disables
-  primary rotation for that delegation. Rotation cursors live in memory per
-  scope (`global` or project, per preset) and increment synchronously so
-  parallel fan-outs receive consecutive indices.
+  `Round-robin all (global)` (`round-robin-global`), or `Round-robin fallbacks`
+  (`round-robin-fallbacks`), configurable at both worker level and per preset.
+  `Sequential` always starts on the primary model and walks fallbacks in order
+  on failure; `Round-robin all` rotates consecutive delegations per project
+  across the deduplicated `[primary, ...fallbacks]` ring and falls back along
+  the rest of the ring on failure; `Round-robin all (global)` works the same
+  way using one shared counter across all projects (still independent per
+  preset); `Round-robin fallbacks` always starts on the primary model and lazily
+  rotates which fallback runs first only when the primary fails (with 2+
+  fallbacks configured). Under a `Flexible` scope, a call-level
+  `provider`/`providerId` or `model` override disables primary rotation for that
+  delegation. Rotation cursors live in memory per scope (per project or global
+  shared, per preset) and increment synchronously so parallel fan-outs receive
+  consecutive indices.
 - **Per-unit model overrides** `Pinned` (default) or `Flexible`. Pinned runs
   every worker on the execution above, or on a stored kind it names as a preset:
   a delegation that passes `model`, `provider`, `reasoning` or `permissionMode`
@@ -443,7 +446,7 @@ with `--clear`, manages the fallback chain (up to 5 entries) with
 `--fallback-provider`, `--fallback-model`, `--fallback-permission`,
 `--add-fallback`, `--remove-fallback <index>` (1-based) and `--clear-fallback`,
 and sets or clears model rotation with
-`--rotation <sequential|round-robin|round-robin-fallbacks>` and
+`--rotation <sequential|round-robin|round-robin-global|round-robin-fallbacks>` and
 `--clear-rotation`. Adding `--preset <name>` (`build`, `review`, or `research`)
 applies execution, fallback, or rotation flags to that preset instead of the
 worker configuration:
@@ -567,7 +570,8 @@ show `#1`, `#2`, … ranks with reorder (`↑`/`↓`) and **Remove** buttons, a
 **+ Add fallback** button (replaced by `Maximum 5 fallbacks reached` at 5), and
 inline warnings if an incomplete saved fallback override is present so it
 remains visible and clearable. Below it, **Model rotation** selects
-**Sequential**, **Round-robin all**, or **Round-robin fallbacks** (in Project
+**Sequential**, **Round-robin all**, **Round-robin all (global)**, or
+**Round-robin fallbacks** (in Project
 scope, with `Inherit (<mode>)` / `Inherit global`, **Inherited from Global**,
 and `overrides Global` indicators).
 
@@ -592,7 +596,7 @@ and **Rotation** controls:
   retries keep the lane's reasoning.
 - Below the preset fallback list, **Rotation** chooses `Inherit (<mode>)` (the
   effective worker rotation) or an explicit mode (**Sequential**,
-  **Round-robin all**, **Round-robin fallbacks**). Editing the preset's model,
+  **Round-robin all**, **Round-robin all (global)**, **Round-robin fallbacks**). Editing the preset's model,
   permission, or top-level execution preserves its fallback chain and rotation;
   clicking **Default** on the preset removes the preset together with its
   fallback chain and rotation. Presets that store only a fallback, only
@@ -804,7 +808,7 @@ bb orchestrator-mode off
 | `contract [--thread <id>] [--rules <text>] [--clear-rules] [--json]` | Print the exact instructions this thread receives, or set and clear the project rules appended to them. |
 | `violations [--thread <id>] [--clear] [--json]` | List violations, or clear them and reset correction counters. |
 | `default [on\|off] [--json]` | Show or set the default for new threads. |
-| `worker [--provider <id>] [--model <id>] [--reasoning <level>] [--tier <default\|fast>] [--permission <mode>] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-permission <mode>] [--add-fallback] [--remove-fallback <index>] [--clear-fallback] [--rotation <sequential\|round-robin\|round-robin-fallbacks>] [--clear-rotation] [--preset <name>] [--clear-preset <name>] [--clear] [--clear-all] [--json]` | Show, set or clear (`--clear` clears worker execution, fallback chain, and rotation while keeping presets; `--clear-all` resets everything) the execution every delegated worker defaults to, the ordered fallback chain (up to 5 entries, worker-level or per-preset), model rotation (`sequential`, `round-robin`, `round-robin-fallbacks`), and named execution presets. With `--preset`, execution, fallback (`--fallback-*`, `--add-fallback`, `--remove-fallback <1-based-index>`, `--clear-fallback`), and rotation (`--rotation`, `--clear-rotation`) flags apply to that named preset. `--fallback-*` without `--add-fallback` sets/patches entry 1; `--add-fallback` appends a new complete entry up to 5; `--remove-fallback` removes a 1-based index. Refuses incomplete pairs, out-of-range indices, overflow past 5, and conflicting flag combinations. |
+| `worker [--provider <id>] [--model <id>] [--reasoning <level>] [--tier <default\|fast>] [--permission <mode>] [--fallback-provider <id>] [--fallback-model <id>] [--fallback-permission <mode>] [--add-fallback] [--remove-fallback <index>] [--clear-fallback] [--rotation <sequential\|round-robin\|round-robin-global\|round-robin-fallbacks>] [--clear-rotation] [--preset <name>] [--clear-preset <name>] [--clear] [--clear-all] [--json]` | Show, set or clear (`--clear` clears worker execution, fallback chain, and rotation while keeping presets; `--clear-all` resets everything) the execution every delegated worker defaults to, the ordered fallback chain (up to 5 entries, worker-level or per-preset), model rotation (`sequential`, `round-robin`, `round-robin-global`, `round-robin-fallbacks`), and named execution presets. With `--preset`, execution, fallback (`--fallback-*`, `--add-fallback`, `--remove-fallback <1-based-index>`, `--clear-fallback`), and rotation (`--rotation`, `--clear-rotation`) flags apply to that named preset. `--fallback-*` without `--add-fallback` sets/patches entry 1; `--add-fallback` appends a new complete entry up to 5; `--remove-fallback` removes a 1-based index. Refuses incomplete pairs, out-of-range indices, overflow past 5, and conflicting flag combinations. |
 
 `--thread` (alias `-t`) defaults to the thread running the command. In an
 ordinary terminal, provide a thread ID for thread commands. `delegate` requires
